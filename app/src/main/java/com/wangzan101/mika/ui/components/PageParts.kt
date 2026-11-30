@@ -43,14 +43,14 @@ import com.wangzan101.mika.ui.theme.MikaType
 @Composable
 fun SubPage(
     title: String,
-    onBack: () -> Unit,
+    onBack: (() -> Unit)?,
     modifier: Modifier = Modifier,
     right: (@Composable RowScope.() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     PageBackground {
         Column(Modifier.fillMaxSize()) {
-            TopBar(title, MikaIcons.Back, onBack, stringResource(R.string.back), right = right)
+            TopBar(title, onBack?.let { MikaIcons.Back }, onBack ?: {}, stringResource(R.string.back), right = right)
             Column(
                 modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding()
                     .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),

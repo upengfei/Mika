@@ -23,6 +23,7 @@ class AppAccessScreenPort(
     private val ownPackage: String? = null,
     private val windowToken: (() -> Long)? = null,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val onlyPackage: String? = null,
 ) : ScreenPort {
     /** 上一次核对通过时的窗口计数、名单版本、是否在保护 Mika 自己的界面、时刻。 */
     private class Verified(val token: Long, val revision: Long, val guarded: Boolean, val at: Long)
@@ -33,8 +34,8 @@ class AppAccessScreenPort(
         val state = appAccess.current()
         if (!state.available) throw AppAccessDenied("app_access_unavailable", null)
         val guarded = protectedUi()
-        if (state.blocked.isEmpty() && !guarded) return
-        if (stillVerified(state, guarded)) return
+        if (onlyPackage == null && state.blocked.isEmpty() && !guarded) return
+        if (onlyPackage == null && stillVerified(state, guarded)) return
         val token = windowToken?.invoke()
         verify(state, packages(), guarded, token)
     }
@@ -58,6 +59,9 @@ class AppAccessScreenPort(
             s = appAccess.current()
         }
         if (!s.available) throw AppAccessDenied("app_access_unavailable", null)
+        if (onlyPackage != null && (targets.isEmpty() || targets.any { it != onlyPackage })) {
+            throw AppAccessDenied("app_access_test_scope", targets.firstOrNull { it != onlyPackage })
+        }
         for (pkg in targets) {
             if (guarded && ownPackage != null && pkg == ownPackage) throw AppAccessDenied("app_access_protected", pkg)
             s.denial(pkg)?.let { throw it }
@@ -70,7 +74,7 @@ class AppAccessScreenPort(
         val state = appAccess.current()
         if (!state.available) throw AppAccessDenied("app_access_unavailable", null)
         val guarded = protectedUi()
-        if (state.blocked.isEmpty() && !guarded) return read()
+        if (onlyPackage == null && state.blocked.isEmpty() && !guarded) return read()
         // 计数先取:读的过程中窗口变了,下一次就不沿用
         val token = windowToken?.invoke()
         val snap = read()
@@ -86,6 +90,7 @@ class AppAccessScreenPort(
     }
 
     private fun target(packageName: String) {
+        if (onlyPackage != null && packageName != onlyPackage) throw AppAccessDenied("app_access_test_scope", packageName)
         appAccess.current().denial(packageName)?.let { throw it }
     }
 

@@ -95,6 +95,29 @@ class AgentLoopReplayTest {
         assertEquals(1, main.requests.size)
     }
 
+    @Test fun strictRegressionStopsAtDivergenceWithoutModelRecovery() = runBlocking {
+        val main = FakeModel(finish)
+        val sink = Events()
+        val screen = Notes.screen().apply {
+            pages["home"] = listOf(ui("@e4", "text", "请先登录", listOf(0, 0, 999, 60), clickable = false))
+        }
+        val extensions = object : RunExtensions {
+            override fun fixedRegression(task: String) = true
+            override suspend fun directReplay(task: String) = true
+        }
+        val agent = AgentLoop(main, toolDispatcher(screen), "BASE", sink = sink,
+            flags = SpeedFlags(replay = true), extensions = extensions,
+            routes = RouteMatcher(FakeModel(), MemRoutes(Notes.route()), null))
+
+        val outcome = agent.run("$goal\nTest run mode: Regression\nTest route id: r1")
+
+        assertEquals(FailKind.Guard, (outcome as TaskState.Failed).kind)
+        assertTrue(outcome.reason.contains("第 2 步"))
+        assertEquals(listOf(true, false), sink.all.filterIsInstance<RunEvent.Replay>().map { it.matched })
+        assertTrue(main.requests.isEmpty())
+        assertTrue(screen.typed.isEmpty())
+    }
+
     @Test fun divergedRouteNeverInvokesFastCompletion() = runBlocking {
         var attempts = 0
         val screen = Notes.screen().apply { links.clear() }

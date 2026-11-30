@@ -74,6 +74,37 @@ class TestExecutionServiceTest {
         assertTrue(receipt.executionId.isNotBlank())
     }
 
+    @Test fun strictRegressionKeepsRevisionAndPersistsReceiptBeforeDispatch() {
+        var prepared: TestExecutionReceipt? = null
+        var receivedGoal: String? = null
+        val service = TestExecutionService { goal, _ ->
+            assertTrue(prepared != null)
+            receivedGoal = goal
+        }
+        val contract = TestTaskContract(id = "settings", command = "检查通知设置", modelPolicy = TestModelPolicy("fixed", "p1"))
+        val receipt = service.start(contract, caseVersion = 3, mode = TestRunMode.Regression) { prepared = it }
+
+        val identity = parseTestRunIdentity(requireNotNull(receivedGoal))
+        assertEquals(TestRunMode.Regression, identity?.mode)
+        assertEquals(3, identity?.caseVersion)
+        assertEquals(receipt.executionId, identity?.executionId)
+    }
+
+    @Test fun structuredCaseKeepsSelectorsThroughYamlExport() {
+        val contract = TestTaskContract(
+            id = "settings", command = "复验设置", targetApp = "com.example.settings",
+            modelPolicy = TestModelPolicy("fixed", "p1"),
+            steps = listOf(
+                TestStepSpec("open", "打开应用", uiAction = com.wangzan101.mika.core.automation.TestUiAction.Open),
+                TestStepSpec("switch", "切换通知", uiAction = com.wangzan101.mika.core.automation.TestUiAction.Tap,
+                    resourceId = "com.example.settings:id/notifications", beforeText = "设置"),
+                TestStepSpec("reopen", "重新打开", uiAction = com.wangzan101.mika.core.automation.TestUiAction.Reopen),
+            ),
+        )
+        val yaml = com.wangzan101.mika.core.automation.TestTaskContracts.encode(contract, com.wangzan101.mika.core.automation.TestTaskFormat.YAML)
+        assertEquals(contract, com.wangzan101.mika.core.automation.TestTaskContracts.parse(yaml))
+    }
+
     @Test fun schedulesContractUsingConfiguredInterval() {
         var scheduled: List<Any?> = emptyList()
         val service = TestExecutionService(

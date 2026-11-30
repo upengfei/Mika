@@ -25,7 +25,18 @@ data class TestTaskContract(
 data class TestStepSpec(
     val id: String,
     val instruction: String,
+    val uiAction: TestUiAction? = null,
+    val resourceId: String? = null,
+    val beforeText: String? = null,
+    val afterText: String? = null,
 )
+
+@Serializable
+enum class TestUiAction {
+    @SerialName("open") Open,
+    @SerialName("reopen") Reopen,
+    @SerialName("tap") Tap,
+}
 
 @Serializable
 data class TestAssertionSpec(
@@ -89,7 +100,13 @@ object TestTaskContracts {
             contract.targetApp?.let { appendLine("targetApp: ${quote(it)}") }
             if (contract.steps.isNotEmpty()) {
                 appendLine("steps:")
-                contract.steps.forEach { appendLine("  - id: ${quote(it.id)}\n    instruction: ${quote(it.instruction)}") }
+                contract.steps.forEach { step ->
+                    appendLine("  - id: ${quote(step.id)}\n    instruction: ${quote(step.instruction)}")
+                    step.uiAction?.let { appendLine("    uiAction: ${it.name.lowercase()}") }
+                    step.resourceId?.let { appendLine("    resourceId: ${quote(it)}") }
+                    step.beforeText?.let { appendLine("    beforeText: ${quote(it)}") }
+                    step.afterText?.let { appendLine("    afterText: ${quote(it)}") }
+                }
             }
             if (contract.assertions.isNotEmpty()) {
                 appendLine("assertions:")
@@ -112,6 +129,14 @@ object TestTaskContracts {
         if (contract.command.isBlank()) add("command must not be blank")
         if (contract.steps.any { it.id.isBlank() || it.instruction.isBlank() }) add("steps must have non-blank id and instruction")
         if (contract.steps.map { it.id }.distinct().size != contract.steps.size) add("step ids must be unique")
+        if (contract.steps.any { it.uiAction == TestUiAction.Tap && it.resourceId.isNullOrBlank() }) {
+            add("tap steps need a unique resourceId")
+        }
+        if (contract.steps.any { it.uiAction != null } &&
+            (contract.targetApp.isNullOrBlank() || contract.steps.any { it.uiAction == null } ||
+                contract.steps.firstOrNull()?.uiAction !in setOf(TestUiAction.Open, TestUiAction.Reopen))) {
+            add("structured UI steps need a targetApp, a structured action on every step and an opening step")
+        }
         if (contract.assertions.any { it.id.isBlank() || it.description.isBlank() }) add("assertions must have non-blank id and description")
         if (contract.assertions.any { it.expectedText != null && it.expectedText.isBlank() }) add("assertion expectedText must not be blank")
         contract.assertions.groupBy { it.id }.filterValues { it.size > 1 }.keys.forEach { add("duplicate assertion id: $it") }

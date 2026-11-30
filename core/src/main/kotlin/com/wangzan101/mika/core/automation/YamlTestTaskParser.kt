@@ -4,6 +4,8 @@ import kotlinx.serialization.json.Json
 
 /** A deliberately small YAML reader for the task contract; it accepts mappings, sequences and scalar values. */
 internal object YamlTestTaskParser {
+    private val stepFields = setOf("id", "instruction", "uiAction", "resourceId", "beforeText", "afterText")
+
     private data class Item(val indent: Int, val text: String)
 
     fun parse(input: String): TestTaskContract {
@@ -41,14 +43,14 @@ internal object YamlTestTaskParser {
                     val rest = line.removePrefix("- ").trim()
                     if (rest.isNotEmpty()) {
                         val (key, value) = split(rest)
-                        require(key in if (section == "steps") setOf("id", "instruction") else setOf("id", "kind", "description", "required", "expectedText")) {
+                        require(key in if (section == "steps") stepFields else setOf("id", "kind", "description", "required", "expectedText")) {
                             "Unknown YAML field '$key' in $section"
                         }
                         current[key] = value
                     }
                 } else {
                     val (key, value) = split(line)
-                    require(key in if (section == "steps") setOf("id", "instruction") else setOf("id", "kind", "description", "required", "expectedText")) {
+                    require(key in if (section == "steps") stepFields else setOf("id", "kind", "description", "required", "expectedText")) {
                         "Unknown YAML field '$key' in $section"
                     }
                     current?.set(key, value)
@@ -68,7 +70,17 @@ internal object YamlTestTaskParser {
             name = scalar(root["name"] ?: root["id"].orEmpty()),
             command = scalar(root["command"].orEmpty()),
             targetApp = root["targetApp"]?.let(::scalar),
-            steps = steps.map { TestStepSpec(scalar(it["id"].orEmpty()), scalar(it["instruction"].orEmpty())) },
+            steps = steps.map { step ->
+                TestStepSpec(scalar(step["id"].orEmpty()), scalar(step["instruction"].orEmpty()),
+                    uiAction = step["uiAction"]?.let { raw ->
+                        TestUiAction.entries.firstOrNull { it.name.equals(scalar(raw), ignoreCase = true) }
+                            ?: error("uiAction must be open, reopen or tap")
+                    },
+                    resourceId = step["resourceId"]?.let(::scalar),
+                    beforeText = step["beforeText"]?.let(::scalar),
+                    afterText = step["afterText"]?.let(::scalar),
+                )
+            },
             assertions = assertions.map {
                 TestAssertionSpec(
                     id = scalar(it["id"].orEmpty()),

@@ -64,17 +64,19 @@ class Replayer(
             val verb = tools.index[step.tool]?.takeIf { it.routable }?.verb ?: return diverged("not a replayable action", "")
             // 锁屏、被拿走时先等;等完再读屏,核对和执行都按等完之后的一屏(执行入口不再等第二次)
             gate()
-            val snap = read() ?: return diverged("the screen could not be read", "")
-            if (snap.protected) return diverged("the page is protected", PROTECTED_SEEN)
-            val seen = summary(snap)
-            step.before.packageName?.let { if (snap.packageName != it) return diverged("the foreground app is not $it", seen) }
-            val names = snap.elements.map { it.name.trim() }.toSet()
+            val opensWithoutInitialPage = choice.explicitSteps && verb == Verb.LaunchApp &&
+                step.before.packageName == null && step.before.texts.isEmpty()
+            val snap = if (opensWithoutInitialPage) null else read() ?: return diverged("the screen could not be read", "")
+            if (snap?.protected == true) return diverged("the page is protected", PROTECTED_SEEN)
+            val seen = snap?.let(::summary).orEmpty()
+            step.before.packageName?.let { if (snap?.packageName != it) return diverged("the foreground app is not $it", seen) }
+            val names = snap?.elements.orEmpty().map { it.name.trim() }.toSet()
             val need = minOf(2, step.before.texts.size)
             if (step.before.texts.count { it in names } < need) return diverged("the page before the action does not match", seen)
 
             val args = build(step, choice.slots) ?: return diverged("the slots in the arguments cannot be filled", seen)
             val target = step.target?.let { sel ->
-                find(snap, sel, choice.slots) ?: return diverged("the target element is not unique or not found", seen)
+                snap?.let { find(it, sel, choice.slots, choice.explicitSteps) } ?: return diverged("the target element is not unique or not found", seen)
             }
             if (verb == Verb.Tap && target == null) return diverged("the tap has no target to check", seen)
             // 链接只开参考资料里此刻还在的:资料改过,路线里记着的链接就不再放行
@@ -82,7 +84,7 @@ class Replayer(
                 fun arg(k: String) = (args[k] as? JsonPrimitive)?.contentOrNull
                 if (!tools.linkAllowed(arg("action"), arg("uri"), arg("package"))) return diverged("the link is no longer in the reference material", seen)
             }
-            val call = target?.let { JsonObject(args + mapOf("ref" to JsonPrimitive(it.ref), "snapshotId" to JsonPrimitive(snap.snapshotId))) } ?: args
+            val call = target?.let { JsonObject(args + mapOf("ref" to JsonPrimitive(it.ref), "snapshotId" to JsonPrimitive(requireNotNull(snap).snapshotId))) } ?: args
 
             val id = "replay-${++seq}"
             val out = when (val o = executor.run(Part.ToolCall(id, step.tool, call.toString()), Origin.Replay)) {
@@ -101,7 +103,9 @@ class Replayer(
                         "this run cannot get approval for a payment step", seen,
                         error = "approval_unavailable",
                     )
-                    else -> error("unexpected refusal ${o.code}")
+                    else -> if (com.wangzan101.mika.core.access.AppAccessDenied.isAppAccessCode(o.code)) {
+                        return diverged("the current page is outside the test scope or cannot be verified", seen, error = o.code)
+                    } else error("unexpected refusal ${o.code}")
                 }
                 is ActionOutcome.Cancelled -> return diverged("cancelled", seen)
             }
@@ -118,6 +122,11 @@ class Replayer(
             val landed = exec.content["changed"] == JsonPrimitive(true) || exec.content["verification"] == JsonPrimitive("match") ||
                 (effective && verb in OPENS) ||
                 step.after.texts.any { it in shown }
+            if (choice.explicitSteps && (fresh?.protected == true ||
+                    (step.after.packageName != null && fresh?.packageName != step.after.packageName) ||
+                    !shown.containsAll(step.after.texts))) {
+                return diverged("the expected page after the action was not observed", now, executed = true)
+            }
             if (!landed) return diverged("no expected change after the action", now, executed = true)
             event(i, true, describe(step, choice.slots))
         }
@@ -155,9 +164,12 @@ class Replayer(
      * 记录时唯一、现在却不止一个:页面已不是那时的样子(如列表里多了同名条目),不认。
      * 记录时就不唯一:取同序号的那个,且只有它离记录时的位置不超过屏宽 15% 才认。
      */
-    private fun find(s: ScreenSnapshot, sel: Selector, slots: List<String>): UiElement? {
+    private fun find(s: ScreenSnapshot, sel: Selector, slots: List<String>, explicitSteps: Boolean): UiElement? {
         val name = fill(sel.name, slots) ?: return null
-        val same = s.elements.filter { it.role == sel.role && it.resourceId == sel.resourceId && (name.isEmpty() || it.name.trim() == name) }
+        val same = s.elements.filter {
+            (it.role == sel.role || (explicitSteps && sel.role.isEmpty() && !sel.resourceId.isNullOrBlank())) &&
+                it.resourceId == sel.resourceId && (name.isEmpty() || it.name.trim() == name)
+        }
         if (same.size == 1) return same.single()
         if (same.isEmpty() || sel.uniqueAtRecord || sel.bounds.size != 4) return null
         fun near(e: UiElement) = e.bounds.size == 4 && hypot(cx(e.bounds) - cx(sel.bounds), cy(e.bounds) - cy(sel.bounds)) <= NEAR

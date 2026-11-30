@@ -369,7 +369,7 @@ fun ChatScreen(
             recommendedTestCases = emptyList()
         } else {
             val result = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                val cases = TestCaseRepository(File(context.filesDir, "test-case-repository")).search()
+                val cases = TestCaseRepository.shared(context).search()
                 val runRepository = TestRunRepository(com.wangzan101.mika.record.RunStore(context))
                 val runs = runRepository.testRuns()
                 val successfulIds = runs.asSequence()

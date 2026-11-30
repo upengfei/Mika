@@ -21,8 +21,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
 
 /** Mika 的无障碍服务:操作和事件转给当前已连接实例,任务持有旧实例时也能在重连后恢复。 */
 open class ScreenAccessibility : AccessibilityService() {
@@ -134,17 +132,21 @@ open class ScreenAccessibility : AccessibilityService() {
             .setDisplayId(displayId)
             .apply { strokes.forEach(::addStroke) }
             .build()
-        suspend fun send(): Boolean = suspendCancellableCoroutine { cont ->
-            val callback = object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription) {
-                    if (cont.isActive) cont.resume(true)
-                }
+        suspend fun send(): Boolean {
+            // 系统不保证一定回音(手势下发后服务被重新绑定、目标那块虚拟屏没了):等过整段手势加一段余量就按已下发处理,
+            // 成没成由动作后核对看画面;不按失败,失败会让调用方换通道再注入一次
+            val waitMs = gestureResultWaitMs(strokes.map { it.startTime to it.duration })
+            val result = awaitSystemCallback(waitMs) { done ->
+                val callback = object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription) { done(true) }
 
-                override fun onCancelled(gestureDescription: GestureDescription) {
-                    if (cont.isActive) cont.resume(false)
+                    override fun onCancelled(gestureDescription: GestureDescription) { done(false) }
                 }
+                if (!service.dispatchGesture(gesture, callback, null)) done(false)
             }
-            if (!service.dispatchGesture(gesture, callback, null) && cont.isActive) cont.resume(false)
+            if (result != null) return result
+            Log.w(TAG, "gesture result not reported within $waitMs ms; continuing as delivered")
+            return true
         }
         // 注入是在用户屏幕上操作别的 App,不是操作 Mika 自己的浮层;所有单点、双击和拖动统一隔离
         return service.overlayHost?.passInjectedGesturesThrough { send() } ?: send()
@@ -168,34 +170,39 @@ open class ScreenAccessibility : AccessibilityService() {
         return screenshotOnce()
     }
 
-    private suspend fun screenshotOnce(): MainShot = suspendCancellableCoroutine { cont ->
-        val service = instance.value
-        if (service == null) {
-            cont.resume(MainShot.Failed(ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS))
-            return@suspendCancellableCoroutine
-        }
-        // takeScreenshot 是安卓 11 起才有的;更早的系统当作截不到,不让胶囊的截屏路径崩掉。
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
-            cont.resume(MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
-            return@suspendCancellableCoroutine
-        }
-        service.takeScreenshot(Display.DEFAULT_DISPLAY, service.mainExecutor, object : TakeScreenshotCallback {
-            override fun onSuccess(result: ScreenshotResult) {
-                val shot = runCatching {
-                    result.hardwareBuffer.use { buffer ->
-                        val hw = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return@runCatching null
-                        hw.copy(Bitmap.Config.ARGB_8888, false).also { hw.recycle() }
-                    }
-                }.getOrNull()
-                if (cont.isActive) cont.resume(shot?.let(MainShot::Ok) ?: MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
-            }
+    private fun recycleMainShot(shot: MainShot) {
+        if (shot is MainShot.Ok) shot.bitmap.recycle()
+    }
 
-            override fun onFailure(errorCode: Int) {
-                // 屏上有防截屏窗口:安卓 14 起有专门的错误码;更早的系统截出来是黑的,由调用方看画面判断
-                val secure = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW
-                if (cont.isActive) cont.resume(if (secure) MainShot.Secure else MainShot.Failed(errorCode))
-            }
-        })
+    private suspend fun screenshotOnce(): MainShot {
+        val service = instance.value ?: return MainShot.Failed(ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS)
+        // takeScreenshot 是安卓 11 起才有的;更早的系统当作截不到,不让胶囊的截屏路径崩掉。
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)
+        // 系统不保证一定回音:过了余量就按截不到处理
+        val shot = awaitSystemCallback(SYSTEM_CALLBACK_GRACE_MS, discard = ::recycleMainShot) { done ->
+            service.takeScreenshot(Display.DEFAULT_DISPLAY, service.mainExecutor, object : TakeScreenshotCallback {
+                override fun onSuccess(result: ScreenshotResult) {
+                    val bitmap = runCatching {
+                        result.hardwareBuffer.use { buffer ->
+                            val hw = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace) ?: return@runCatching null
+                            hw.copy(Bitmap.Config.ARGB_8888, false).also { hw.recycle() }
+                        }
+                    }.getOrNull()
+                    val shot: MainShot = bitmap?.let(MainShot::Ok) ?: MainShot.Failed(ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)
+                    // 已经不等了(过了时限)才到的画面没人用,马上还回去
+                    if (!done(shot)) recycleMainShot(shot)
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    // 屏上有防截屏窗口:安卓 14 起有专门的错误码;更早的系统截出来是黑的,由调用方看画面判断
+                    val secure = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && errorCode == ERROR_TAKE_SCREENSHOT_SECURE_WINDOW
+                    done(if (secure) MainShot.Secure else MainShot.Failed(errorCode))
+                }
+            })
+        }
+        if (shot != null) return shot
+        Log.w(TAG, "screenshot result not reported within $SYSTEM_CALLBACK_GRACE_MS ms")
+        return MainShot.Failed(SHOT_TIMED_OUT)
     }
 
     /**
@@ -233,6 +240,7 @@ open class ScreenAccessibility : AccessibilityService() {
     companion object {
         private const val EVENT_BUFFER = 64
         /** 两次截图之间系统要求的间隔(安卓原版是一秒)。 */
+        private const val SHOT_TIMED_OUT = -1
         private const val SCREENSHOT_INTERVAL_MS = 1_000L
 
         // 保持热流:调用方用 UNDISPATCHED 先订阅再操作,不要因服务切换引入异步订阅窗口。

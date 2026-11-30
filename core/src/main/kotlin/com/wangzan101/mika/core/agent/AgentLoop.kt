@@ -61,6 +61,7 @@ import com.wangzan101.mika.core.tool.AskPort
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.tool.ToolExecution
 import com.wangzan101.mika.core.tool.Verb
+import com.wangzan101.mika.core.uistate.interfaces
 import com.wangzan101.mika.core.replay.RouteMatcher
 import com.wangzan101.mika.core.verify.Verifier
 import kotlin.coroutines.EmptyCoroutineContext
@@ -87,6 +88,12 @@ import java.time.ZoneId
 import com.wangzan101.mika.core.userscreen.UserScreenSource
 import com.wangzan101.mika.core.general.HISTORY_READ
 import com.wangzan101.mika.core.general.VIEW_USER_SCREEN
+
+private val EXPLORATION_VERBS = setOf(
+    Verb.LaunchApp, Verb.Observe, Verb.ListElements, Verb.Query, Verb.Tap, Verb.TypeText,
+    Verb.ClearText, Verb.Scroll, Verb.Swipe, Verb.Back, Verb.Wait, Verb.AskUser,
+    Verb.HandToUser, Verb.RequestConfirmation, Verb.EndNotDone,
+)
 
 /** 批做完后另看的一眼:内容和画面同一时刻。 */
 private fun batchViewNote(content: String) = Feedback.format("batch_view_note", "screen" to content)
@@ -249,7 +256,7 @@ class AgentLoop(
         override suspend fun awaitAnswer(prompt: String, options: List<String>?) = user.awaitAnswer(prompt, options)
     }
     init { tools.ctx.ask = askPort }
-    private val replay = routes?.let { RouteReplay(it, tools, ::awaitGate, { r -> gateState = r; _state.value = r }, ::emit, clock, extensions) }
+    private val replay = routes?.let { RouteReplay(it, tools, ::awaitGate, { r -> gateState = r; _state.value = r }, ::emit, clock, extensions, sink::media) }
 
     @Volatile private var job: Job? = null
     /** 锁屏/被拿走关卡等完之后恢复的界面状态(当前这一步、批或回放)。 */
@@ -420,9 +427,12 @@ class AgentLoop(
         // 开局预先展开:上一轮用过的组,和这次的话一定用得上的(见 ToolDispatcher.preload)
         tools.preload(task, priorTurns.lastOrNull()?.groups.orEmpty()).forEach { emit(RunEvent.State(now(), "tools_preloaded", it)) }
         var openGroups = tools.expanded
-        val batchSpec = BatchRunner.spec(tools.batchable()).takeIf { flags.batchSteps }
+        val explorationTarget = extensions.explorationTarget(task)
+        val stepLimit = if (explorationTarget == null) maxSteps else minOf(maxSteps, 30)
+        val batchSpec = BatchRunner.spec(tools.batchable()).takeIf { flags.batchSteps && explorationTarget == null }
         fun keep(s: ToolSpec): Boolean {
             val verb = tools.verb(s.name)
+            if (explorationTarget != null && verb !in EXPLORATION_VERBS) return false
             return (confirmations != null || verb != Verb.RequestConfirmation) && (memory != null || verb !in MEMORY_VERBS)
         }
         // 提示词版本按每组都展开的样子算:同一版提示词不因这次展开了哪几组而不同
@@ -527,9 +537,11 @@ class AgentLoop(
             emit(RunEvent.State(now(), "intent_gate", result?.name ?: "unavailable"))
             return result
         }
+        val fixedRegression = extensions.fixedRegression(task)
         // 第一次模型调用之前:有合适的路线就先照着做,不调模型;做完或对不上都交还模型
         // 路线只记、只放手机上的做法:点名用网页的任务不回放
-        if (flags.replay && replay != null && !task.trimStart().startsWith(WEB_CHANNEL_PREFIX)) {
+        if ((flags.replay || fixedRegression) && replay != null && explorationTarget == null && !task.trimStart().startsWith(WEB_CHANNEL_PREFIX) &&
+            (!fixedRegression || extensions.directReplay(task))) {
             val reviewRoute = !extensions.directReplay(task) && provenance.origin == RunOrigin.Ui && intentGate != null && routeMatcher?.candidates(task)?.isNotEmpty() == true
             if (reviewRoute) intent = assessIntent()
             if (!reviewRoute || intent == IntentGate.Intent.Read || intent == IntentGate.Intent.Act) {
@@ -544,7 +556,16 @@ class AgentLoop(
             }
         }
 
-        for (step in 1..maxSteps) {
+        if (fixedRegression) {
+            val reason = when {
+                replay?.stoppedAt() != null -> "固定回归在第 ${replay.stoppedAt()} 步中止，请查看运行证据。"
+                replay?.replayAttempted() == true -> "固定回归未完成验证，请查看运行证据。"
+                else -> "固定回归没有适用于当前 App 构建的已验证路线。请另开 AI 探索以检查路径。"
+            }
+            return TaskState.Failed(reason, FailKind.Guard)
+        }
+
+        for (step in 1..stepLimit) {
             appendSteers(history, inbox)
             if (maxSteps != Int.MAX_VALUE) TurnPolicy.beforeStep(TurnSnapshot(step, maxSteps))?.let { history += ctx.notice(it.source, it.text) }
             appendRuntimeState(history, place, labels, step)
@@ -676,6 +697,10 @@ class AgentLoop(
             }
             val args = parseArgs(first.argsJson)
 
+            if (explorationTarget != null && !canExplore(first, explorationTarget)) {
+                emit(RunEvent.State(now(), "mp_exploration_scope", "操作被测试范围拦截"))
+                return TaskState.Failed("探索已停止：操作超出指定测试 App 或当前页面不可核验。", FailKind.Guard)
+            }
             // 用户刚同意的那一步要单独做:批里的步不带同意,混进去会被关卡拦下,同意也可能被别的步用掉或作废
             if (((flags.batchSteps && first.name == DO_STEPS_TOOL) || tools.composite(first.name)) && confirmations?.hasGrant == true) {
                 val content = buildJsonObject {
@@ -810,6 +835,7 @@ class AgentLoop(
         }
         appendSteers(history, inbox)
         refreshOffer()
+        if (explorationTarget != null) return TaskState.Failed("探索已达到步数上限。", FailKind.StepLimit)
         return finalTurn(task, history, specs, maxSteps + 1, labels, place, recorder, facts(), inbox)
     }
 
@@ -1042,6 +1068,18 @@ class AgentLoop(
      * 步数用完后最后给一轮,工具只剩 end_not_done:做完了就用文字回答(照样核对,但不再退回,没对上的标成未确认),
      * 做不成就如实说查过什么。这一轮什么也没给(或被截断)仍算步数用完。
      */
+    private suspend fun canExplore(call: Part.ToolCall, target: String): Boolean {
+        val verb = tools.verb(call.name)
+        if (verb !in EXPLORATION_VERBS) return false
+        if (verb == Verb.LaunchApp) {
+            val args = parseArgs(call.argsJson)
+            return (args["package"] as? JsonPrimitive)?.contentOrNull == target && args["user"] == null
+        }
+        if (verb in setOf(Verb.EndNotDone, Verb.AskUser, Verb.Wait, Verb.HandToUser, Verb.RequestConfirmation)) return true
+        val snapshot = tools.interfaces.peek() ?: return false
+        return !snapshot.protected && snapshot.packageName == target
+    }
+
     private suspend fun finalTurn(
         task: String, history: MutableList<Message>, specs: List<ToolSpec>, step: Int, labels: Map<String, String>, place: Place?, recorder: ActionRecorder,
         facts: ReviewFacts, inbox: RunInbox?, closeout: Closeout = Closeout.StepLimit, completion: CompletionPlan? = null,

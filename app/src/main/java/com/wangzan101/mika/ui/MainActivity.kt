@@ -380,7 +380,15 @@ private fun MikaRoot(
     val context = LocalContext.current
     var focusedCallHistoryId by remember { mutableStateOf<String?>(null) }
     val personalStart = remember { FeatureFlags.get(context).personalStart() }
-    val nav = rememberNavStack(if (personalStart && requestedConversation == null) Route.Personal else Route.Chat)
+    val workspace = BuildConfig.BUILD_TYPE == "workspace"
+    val homeRoute = if (workspace) Route.TestWorkspace else Route.Chat
+    val firstRoute = when {
+        requestedConversation != null -> Route.Chat
+        workspace -> homeRoute
+        personalStart -> Route.Personal
+        else -> Route.Chat
+    }
+    val nav = rememberNavStack(firstRoute, root = homeRoute)
     var filesFromDrawer by rememberSaveable { mutableStateOf(false) }
     var filesConversation by rememberSaveable { mutableStateOf<String?>(null) }
     // 从设置页「重新配对」进来时先回到配对一步
@@ -491,11 +499,11 @@ private fun MikaRoot(
             OnboardingStep.Welcome -> nav.show(Route.Welcome)
             OnboardingStep.Model -> nav.show(Route.ModelSetup)
             OnboardingStep.Phone -> { setupRepair = false; nav.show(Route.PhoneSetup) }
-            null -> nav.reset()
+            null -> nav.home()
         }
     }
     LaunchedEffect(Unit) {
-        if (onboarding == null && requestedConversation == null && nav.current != Route.Personal) {
+        if (!workspace && onboarding == null && requestedConversation == null && nav.current != Route.Personal) {
             Onboarding.start(onboardingInputs())?.let(::goOnboarding)
         }
     }
@@ -538,7 +546,7 @@ private fun MikaRoot(
                 conversationChanges = ConversationStore.shared(context).changes,
                 conversationTitle = { ConversationStore.shared(context).title(it) },
                 search = ConversationStore.shared(context).search,
-                onTestWorkspace = if (BuildConfig.BUILD_TYPE == "workspace") ({ nav.pushFromDrawer(Route.TestWorkspace) }) else null,
+                onTestWorkspace = if (BuildConfig.BUILD_TYPE == "workspace") nav::home else null,
                 onSettings = { nav.pushFromDrawer(Route.Settings) },
                 onScreens = { nav.pushFromDrawer(Route.Screens) },
                 onAbout = { nav.pushFromDrawer(Route.About) },
@@ -571,7 +579,7 @@ private fun MikaRoot(
                             reduceMotion = MikaTheme.reduceMotion,
                             onOpenDrawer = openDrawer,
                             openSettings = { nav.push(Route.Settings) },
-                            openTestWorkspace = { nav.push(Route.TestWorkspace) },
+                            openTestWorkspace = nav::home,
                             openRun = { runId = it; nav.push(Route.Run) },
                             openReport = { reportRunId = it; nav.push(Route.Report) },
                             openPlayback = { reportRunId = it; playbackScreenshotId = null; nav.push(Route.Playback) },
@@ -743,7 +751,23 @@ private fun MikaRoot(
                 nav.push(Route.Memory)
             },
         )
-        Route.TestWorkspace -> TestWorkspaceScreen(context, onBack = back)
+        Route.TestWorkspace -> screenStates.SaveableStateProvider(Route.TestWorkspace.name) {
+            TestWorkspaceScreen(
+                context = context,
+                phoneReady = check.phoneReady,
+                modelReady = hasMain,
+                onModels = { nav.push(Route.Models) },
+                onCancelRun = { executionId ->
+                    app.taskState.runs.value.firstOrNull { it.goal.lineSequence().any { line -> line == "Test execution id: $executionId" } }?.cancel()
+                },
+                onBack = back,
+                onChat = nav::reset,
+                onSettings = { nav.push(Route.Settings) },
+                onPhoneSetup = { nav.push(Route.PhoneSetup) },
+                onRunTimeline = { id -> runId = id; nav.push(Route.Run) },
+                hasActiveTask = app.taskState.activeConversations.collectAsState().value.isNotEmpty(),
+            )
+        }
         Route.Screens -> ScreensScreen(app.taskState, onBack = back, onOpenConversation = {
             app.chat.openConversation(it)
             nav.reset()

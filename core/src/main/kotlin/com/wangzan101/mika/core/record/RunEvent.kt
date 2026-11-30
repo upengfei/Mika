@@ -105,7 +105,7 @@ sealed interface RunEvent {
 
     /** 回放路线走到第 [step]/[total] 步;[matched] 为 false 表示在此交还给模型。 */
     @Serializable @SerialName("replay")
-    data class Replay(override val atMs: Long, val routeId: String, val step: Int, val total: Int, val matched: Boolean, val detail: String) : RunEvent
+    data class Replay(override val atMs: Long, val routeId: String, val step: Int, val total: Int, val matched: Boolean, val detail: String, val screenshotId: Int? = null) : RunEvent
 
     /** 一批动作走到第 [step]/[total] 步;[stopped] 时 [reason] 说明为何停在这里。 */
     @Serializable @SerialName("batch")

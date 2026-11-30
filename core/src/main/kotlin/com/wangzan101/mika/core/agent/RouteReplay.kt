@@ -39,6 +39,7 @@ internal class RouteReplay(
     private val emit: (RunEvent) -> Unit,
     private val clock: () -> Long,
     private val extensions: RunExtensions = RunExtensions.None,
+    private val saveScreenshot: (Int, ByteArray) -> Unit = { _, _ -> },
 ) {
     /** 本次任务回放过的路线与结果。 */
     private var replayed: Pair<Route, ReplayOutcome>? = null
@@ -47,6 +48,9 @@ internal class RouteReplay(
         private set
 
     fun reset() { replayed = null; completion = null }
+
+    fun stoppedAt(): Int? = replayed?.second?.let { if (it is ReplayOutcome.Completed) null else it.done + 1 }
+    fun replayAttempted(): Boolean = replayed != null
 
     /** 交还时读屏用最近操作的那块屏的读元素工具(回放的路线落在哪块屏就读哪块)。 */
     private val dumpTool: String get() = tools.index.nameOf(Verb.ListElements, tools.surface)!!
@@ -59,7 +63,7 @@ internal class RouteReplay(
         canComplete: () -> Boolean = { true }, acceptCompletion: () -> Boolean = { true },
     ): Place? {
         val choice = try {
-            withContext(Dispatchers.IO) { routes.choose(task) }
+            extensions.explicitReplay(task) ?: withContext(Dispatchers.IO) { routes.choose(task) }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -72,11 +76,14 @@ internal class RouteReplay(
         val total = choice.route.steps.size
         var running = TaskState.Running(0, REPLAY_NOTE, progress = RunProgress.Replay(1, total))
         show(running)
+        var divergence: RunEvent.Replay? = null
+        val fixed = extensions.fixedRegression(task)
         val replayer = Replayer(
             tools, executor, gate = gate,
             sink = object : RunSink {
                 override fun event(e: RunEvent) {
-                    emit(e)
+                    if (fixed && e is RunEvent.Replay && !e.matched) divergence = e
+                    else emit(e)
                     // 一步对上了就显示下一步
                     if (e is RunEvent.Replay && e.matched && e.step < e.total) {
                         running = running.copy(progress = RunProgress.Replay(e.step + 1, e.total))
@@ -89,7 +96,7 @@ internal class RouteReplay(
         )
         val out = replayer.run(choice)
         replayed = choice.route to out
-        update(choice.route.id) { r ->
+        if (!choice.explicitSteps) update(choice.route.id) { r ->
             when (out) {
                 is ReplayOutcome.Diverged -> {
                     val misses = if (r.missStep == out.done) r.consecutiveMisses + 1 else 1
@@ -103,6 +110,21 @@ internal class RouteReplay(
             // Acceptance closes the inbox atomically. A steer racing verification must receive the full handback below.
             if (completion != null && acceptCompletion()) return null
             completion = null
+        }
+        if (fixed) {
+            divergence?.let { event ->
+                val evidence = try {
+                    tools.evidence(withImage = true)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                val image = evidence?.freshImage.takeUnless { evidence?.protected == true }
+                val id = image?.let { saveScreenshot(REGRESSION_FAILURE_SCREENSHOT, it); REGRESSION_FAILURE_SCREENSHOT }
+                emit(event.copy(screenshotId = id))
+            }
+            return null
         }
         val steps = choice.route.steps
         val doneLines = steps.take(out.done).mapIndexed { i, st -> "${i + 1}. ${Replayer.describe(st, choice.slots)}" }.joinToString("\n")
@@ -162,6 +184,8 @@ internal class RouteReplay(
 
     companion object {
         /** 回放期间界面上这一步的说明。 */
+        private const val REGRESSION_FAILURE_SCREENSHOT = 999998
+
         const val REPLAY_NOTE = "按以往的做法操作"
         /** 同一步连续对不上这么多次就停用路线。 */
         const val ROUTE_MISSES_TO_DISABLE = 2

@@ -23,7 +23,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** 选中的路线和本次原话里的槽值(按 `{1}`、`{2}` 的顺序)。 */
-data class RouteChoice(val route: Route, val slots: List<String>)
+data class RouteChoice(val route: Route, val slots: List<String>, val explicitSteps: Boolean = false)
 
 /**
  * 任务开始时找一条以往成功的路线:先按 App 与字面相似度取候选,再用一次模型调用(没有候选就不调)选定并抽出槽值。
@@ -116,7 +116,9 @@ class RouteMatcher(
         private val TEST_EXECUTION_ID = Regex("(?m)^Test execution id: [A-Za-z0-9-]+\\s*$")
         private val TEST_ROUTE_ID = Regex("(?m)^Test route id: ([A-Za-z0-9_-]+)\\s*$")
 
-        private fun normalizeTestExecutionId(task: String): String = TEST_EXECUTION_ID.replace(task, "").trimEnd()
+        private val TEST_REGRESSION_MODE = Regex("(?m)^Test run mode: Regression[ \t]*\n?")
+        private fun normalizeTestExecutionId(task: String): String =
+            TEST_EXECUTION_ID.replace(TEST_REGRESSION_MODE.replace(task, ""), "").trimEnd()
 
         private fun squash(s: String) = s.filterNot { it.isWhitespace() }
 

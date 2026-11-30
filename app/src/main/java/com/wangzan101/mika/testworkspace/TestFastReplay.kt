@@ -4,6 +4,7 @@ import com.wangzan101.mika.core.agent.*
 import com.wangzan101.mika.core.automation.*
 import com.wangzan101.mika.core.knowledge.GuideCatalog
 import com.wangzan101.mika.core.replay.Route
+import com.wangzan101.mika.core.replay.RouteChoice
 import kotlinx.coroutines.CancellationException
 
 /** One instance per run: immutable admission, fresh version checks, and evidence-based completion. */
@@ -14,6 +15,8 @@ class TestFastReplay(
     private val boundRoute: Route?,
     private val currentVersion: (String) -> String?,
     private val verify: suspend (TaskState.Succeeded) -> TaskState.Succeeded,
+    private val authored: RouteChoice? = null,
+    private val trustedMode: TestRunMode? = null,
 ) : RunExtensions {
     var accepted: TaskState.Succeeded? = null
         private set
@@ -26,19 +29,33 @@ class TestFastReplay(
         !old.isNullOrBlank() && runCatching { currentVersion(p) }.getOrNull() == old
     }
 
-    override suspend fun allowReplay(task: String, route: Route): Boolean =
-        parseTestRunIdentity(task) == null || versionsMatch(route)
+    override fun explicitReplay(task: String): RouteChoice? = authored.takeIf { task == goal && fixedRegression(task) }
+
+    override fun explorationTarget(task: String): String? = if (task == goal && trustedMode == TestRunMode.Exploration) {
+        Regex("(?m)^Test exploration target: ([A-Za-z0-9_.]+)$").findAll(task).lastOrNull()?.groupValues?.get(1)
+    } else null
+
+    override fun fixedRegression(task: String): Boolean =
+        task == goal && trustedMode == TestRunMode.Regression
+
+    override suspend fun allowReplay(task: String, route: Route): Boolean {
+        val identity = parseTestRunIdentity(task) ?: return true
+        if (identity.mode == TestRunMode.Exploration) return false
+        if (identity.mode == TestRunMode.Regression && route.id != (authored?.route?.id ?: boundRouteId)) return false
+        return versionsMatch(route)
+    }
 
     private fun eligible(task: String, route: Route?): Boolean {
         val spec = contract ?: return false
-        if (task != goal || route == null || route.disabled || route.id != boundRouteId || route.steps.isEmpty()) return false
+        if (task != goal || route == null || route.disabled || route.id != (authored?.route?.id ?: boundRouteId) || route.steps.isEmpty()) return false
         if (spec.targetApp.isNullOrBlank() || spec.targetApp !in route.packages) return false
+        if (fixedRegression(task) && route.packages.any { it != spec.targetApp }) return false
         if (spec.assertions.none { it.required && it.kind == TestAssertionKind.HARD }) return false
         if (spec.assertions.any { it.kind != TestAssertionKind.HARD || it.expectedText.isNullOrBlank() }) return false
         return versionsMatch(route)
     }
 
-    override suspend fun directReplay(task: String): Boolean = eligible(task, boundRoute)
+    override suspend fun directReplay(task: String): Boolean = eligible(task, explicitReplay(task)?.route ?: boundRoute)
 
     override suspend fun completeReplay(task: String, route: Route): TaskState.Succeeded? {
         if (!eligible(task, route)) return null

@@ -1,5 +1,6 @@
 package com.wangzan101.mika.testworkspace
 
+import android.content.Context
 import com.wangzan101.mika.core.automation.TestTaskContract
 import com.wangzan101.mika.core.automation.TestTaskContracts
 import com.wangzan101.mika.core.automation.TestTaskFormat
@@ -47,6 +48,8 @@ data class TestCaseExecutionSnapshot(
     val startedAtMs: Long,
     val projectId: String = "default",
     val projectName: String = "Default project",
+    val environment: TestRunEnvironment? = null,
+    val mode: TestRunMode? = null,
 )
 
 @Serializable
@@ -83,8 +86,10 @@ class TestCaseRepository(
             }
         } else TestCaseDatabase()
         ensureDefaults()
-        if (!file.isFile) migrateLegacyTasks()
-        persist()
+        if (!file.isFile) {
+            migrateLegacyTasks()
+            persist()
+        }
     }
 
     @Synchronized fun projects(includeArchived: Boolean = false): List<TestCaseProject> =
@@ -304,16 +309,27 @@ class TestCaseRepository(
     }
 
     @Synchronized
-    fun recordExecution(caseId: String, version: Int, executionId: String, startedAtMs: Long = clock()): TestCaseExecutionSnapshot {
+    fun recordExecution(caseId: String, version: Int, executionId: String, startedAtMs: Long = clock(), environment: TestRunEnvironment? = null, mode: TestRunMode? = null): TestCaseExecutionSnapshot {
         require(database.executions.none { it.executionId == executionId }) { "execution id already exists" }
         val managedCase = requireNotNull(case(caseId)) { "case does not exist" }
         val revision = managedCase.revisions.firstOrNull { it.version == version }
             ?: error("case revision does not exist")
         val project = requireNotNull(project(managedCase.projectId)) { "case project does not exist" }
-        val snapshot = TestCaseExecutionSnapshot(executionId, caseId, revision.version, revision.contract, startedAtMs, project.id, project.name)
+        val snapshot = TestCaseExecutionSnapshot(executionId, caseId, revision.version, revision.contract, startedAtMs, project.id, project.name, environment, mode)
         database = database.copy(executions = database.executions + snapshot)
         persist()
         return snapshot
+    }
+
+    @Synchronized
+    fun recordExploration(projectId: String, contract: TestTaskContract, receipt: TestExecutionReceipt, environment: TestRunEnvironment) {
+        val project = requireNotNull(project(projectId)) { "测试项目不可用" }
+        require(!project.archived) { "测试项目已归档" }
+        require(database.executions.none { it.executionId == receipt.executionId })
+        val snapshot = TestCaseExecutionSnapshot(receipt.executionId, contract.id, 1, contract, receipt.startedAtMs,
+            project.id, project.name, environment, TestRunMode.Exploration)
+        database = database.copy(executions = database.executions + snapshot)
+        persist()
     }
 
     @Synchronized
@@ -359,6 +375,14 @@ class TestCaseRepository(
     }
 
     companion object {
+        private val instances = mutableMapOf<File, TestCaseRepository>()
+
+        @Synchronized
+        fun shared(context: Context): TestCaseRepository {
+            val root = File(context.applicationContext.filesDir, "test-case-repository")
+            return instances.getOrPut(root) { TestCaseRepository(root) }
+        }
+
         const val DEFAULT_PROJECT = "default"
         const val DEFAULT_SUITE = "general"
     }

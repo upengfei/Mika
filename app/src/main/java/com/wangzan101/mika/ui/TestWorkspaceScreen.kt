@@ -1,6 +1,15 @@
 package com.wangzan101.mika.ui
 
 import android.content.Context
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.key
+import androidx.compose.foundation.layout.imePadding
+import com.wangzan101.mika.core.record.RunSummary
+import com.wangzan101.mika.testworkspace.TestCaseDraft
+import com.wangzan101.mika.testworkspace.TestCaseRevision
+import com.wangzan101.mika.testworkspace.TestRunEnvironment
+import com.wangzan101.mika.testworkspace.TestRunMode
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -68,30 +77,52 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.wangzan101.mika.task.TriggerRuntime
 
-private enum class TestWorkspaceSection { Projects, Suites, Cases, History }
+private enum class TestWorkspaceSection { Projects, Suites, Cases, History, Reports }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
-    var section by remember { mutableStateOf<TestWorkspaceSection?>(null) }
-    BackHandler(onBack = { if (section == null) onBack() else section = null })
-    val repository = remember {
-        TestCaseRepository(File(context.filesDir, "test-case-repository"), File(context.filesDir, "test-tasks"))
+fun TestWorkspaceScreen(
+    context: Context,
+    phoneReady: Boolean,
+    modelReady: Boolean,
+    hasActiveTask: Boolean,
+    onBack: () -> Unit,
+    onChat: () -> Unit,
+    onSettings: () -> Unit,
+    onModels: () -> Unit,
+    onCancelRun: (String) -> Unit,
+    onPhoneSetup: () -> Unit,
+    onRunTimeline: (String) -> Unit,
+) {
+    var section by rememberSaveable { mutableStateOf<TestWorkspaceSection?>(null) }
+    var reportId by rememberSaveable { mutableStateOf<String?>(null) }
+    fun back() {
+        when {
+            reportId != null -> reportId = null
+            section != null -> section = null
+            else -> onBack()
+        }
     }
-    val runRepository = remember { TestRunRepository(RunStore(context), File(context.filesDir, "test-reports")) }
-    val executor = remember { TestExecutionService(context) }
+    BackHandler(section != null || reportId != null, onBack = ::back)
+    val repository = remember(context) { TestCaseRepository.shared(context) }
+    val runRepository = remember(context) {
+        TestRunRepository(RunStore(context), File(context.filesDir, "test-reports"), repository::execution)
+    }
+    val executor = remember(context) { TestExecutionService(context) }
     val scope = rememberCoroutineScope()
     var projects by remember { mutableStateOf(repository.projects()) }
-    var selectedProjectId by remember { mutableStateOf(projects.firstOrNull()?.id ?: TestCaseRepository.DEFAULT_PROJECT) }
+    var selectedProjectId by rememberSaveable {
+        mutableStateOf(projects.firstOrNull()?.id ?: TestCaseRepository.DEFAULT_PROJECT)
+    }
     var suites by remember { mutableStateOf(repository.suites(selectedProjectId)) }
-    var selectedSuiteId by remember { mutableStateOf<String?>(null) }
+    var selectedSuiteId by rememberSaveable { mutableStateOf<String?>(null) }
     var cases by remember { mutableStateOf(repository.search(projectId = selectedProjectId)) }
     val replayStates = rememberTestCaseReplayStates(if (section == TestWorkspaceSection.Cases) cases else emptyList())
     var runs by remember { mutableStateOf(runRepository.testRuns()) }
-    var query by remember { mutableStateOf("") }
-    var showArchived by remember { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    var showArchived by rememberSaveable { mutableStateOf(false) }
     var showArchivedProjects by remember { mutableStateOf(false) }
-    var expandedCaseId by remember { mutableStateOf<String?>(null) }
+    var expandedCaseId by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var suiteMenu by remember { mutableStateOf(false) }
     var projectEditorOpen by remember { mutableStateOf(false) }
@@ -116,7 +147,7 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
     var moveProjectId by remember { mutableStateOf("") }
     var moveSuiteId by remember { mutableStateOf("") }
     var pendingSuiteRun by remember { mutableStateOf<List<ManagedTestCase>?>(null) }
-    var historyProjectFilter by remember { mutableStateOf<String?>(null) }
+    var historyProjectFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingExport by remember { mutableStateOf("") }
     var pendingExportName by remember { mutableStateOf("") }
     var pendingReportFile by remember { mutableStateOf<File?>(null) }
@@ -131,6 +162,88 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
             val order = repository.orderedCases(selectedProjectId, selectedSuiteId!!).mapIndexed { index, case -> case.id to index }.toMap()
             found.sortedBy { order[it.id] ?: Int.MAX_VALUE }
         } else found
+    }
+
+    var pendingRevision by remember { mutableStateOf<Pair<ManagedTestCase, TestCaseRevision>?>(null) }
+    var explorationOpen by rememberSaveable { mutableStateOf(false) }
+    var explorationGoal by rememberSaveable { mutableStateOf("") }
+    var explorationTarget by rememberSaveable { mutableStateOf("") }
+    var awaitingExecution by rememberSaveable { mutableStateOf<String?>(null) }
+    var reviewDraft by remember { mutableStateOf<TestTaskContract?>(null) }
+    var expectedText by remember { mutableStateOf("") }
+    var draftInitialText by remember { mutableStateOf("") }
+
+    var batchRunning by remember { mutableStateOf(false) }
+    val runActive = hasActiveTask || awaitingExecution != null || batchRunning
+    val selectedProject = projects.firstOrNull { it.id == selectedProjectId }
+    fun selectProject(id: String) {
+        selectedProjectId = id
+        selectedSuiteId = null
+        query = ""
+        expandedCaseId = null
+        showArchived = false
+        historyProjectFilter = id
+        refreshCases()
+    }
+
+    fun startRun(contract: TestTaskContract, case: ManagedTestCase?, version: Int, mode: TestRunMode) {
+        runCatching {
+            val environment = TestRunEnvironment.read(context, contract.targetApp)
+            require(environment.appVersion != null) { "请先安装指定的测试 App。" }
+            executor.start(contract, caseId = case?.id ?: contract.id, caseVersion = version, mode = mode) { receipt ->
+                if (case == null) {
+                    repository.recordExploration(selectedProjectId, contract, receipt, environment)
+                } else {
+                    repository.recordExecution(case.id, version, receipt.executionId, receipt.startedAtMs, environment, mode)
+                }
+            }
+        }.onSuccess { receipt ->
+            error = null
+            pendingRevision = null
+            explorationOpen = false
+            historyProjectFilter = case?.projectId ?: selectedProjectId
+            runs = runRepository.testRuns()
+            reportId = null
+            section = TestWorkspaceSection.History
+            awaitingExecution = receipt.executionId
+        }.onFailure { error = it.message ?: "无法开始测试" }
+    }
+
+    fun openExploration(goal: String = "", target: String? = selectedProject?.targetApp) {
+        explorationGoal = goal
+        explorationTarget = target.orEmpty()
+        error = null
+        explorationOpen = true
+    }
+
+    LaunchedEffect(Unit) {
+        if (selectedProjectId !in projects.map { it.id }) {
+            selectedProjectId = projects.firstOrNull()?.id ?: TestCaseRepository.DEFAULT_PROJECT
+            selectedSuiteId = null
+        }
+        refreshCases()
+    }
+    LaunchedEffect(section, awaitingExecution, hasActiveTask, batchRunning) {
+        val execution = awaitingExecution
+        if (execution == null && section !in setOf(null, TestWorkspaceSection.History, TestWorkspaceSection.Reports)) return@LaunchedEffect
+        val deadline = System.currentTimeMillis() + 20_000
+        do {
+            runs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runRepository.testRuns() }
+            if (execution != null) {
+                val mine = runs.firstOrNull { runRepository.identity(it.goal)?.executionId == execution }
+                if (mine?.endedAtMs != null) {
+                    awaitingExecution = null
+                    reportId = mine.id
+                    break
+                }
+                if (!hasActiveTask && System.currentTimeMillis() >= deadline) {
+                    awaitingExecution = null
+                    error = "未收到测试运行记录，请检查设备与模型设置。"
+                    break
+                }
+            }
+            delay(1_000)
+        } while (execution != null || hasActiveTask || batchRunning)
     }
 
     fun beginEdit(record: ManagedTestCase?) {
@@ -186,19 +299,83 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
         TestWorkspaceSection.Projects -> stringResource(R.string.test_workspace_project)
         TestWorkspaceSection.Suites -> stringResource(R.string.test_workspace_suite)
         TestWorkspaceSection.Cases -> stringResource(R.string.test_workspace_cases)
-        TestWorkspaceSection.History -> stringResource(R.string.test_workspace_history)
+        TestWorkspaceSection.History -> stringResource(R.string.mp_home_history)
+        TestWorkspaceSection.Reports -> stringResource(R.string.mp_home_reports)
         null -> stringResource(R.string.drawer_test_workspace)
     }
-    SubPage(pageTitle, onBack = { if (section == null) onBack() else section = null }) {
+    val openedReport = runs.firstOrNull { it.id == reportId }
+    key(section, reportId) {
+    SubPage(
+        if (openedReport == null) pageTitle else stringResource(R.string.mp_home_report),
+        onBack = if (section == null && reportId == null) null else ::back,
+        modifier = Modifier.imePadding(),
+        right = if (section == null && reportId == null) ({
+            TextButton(onClick = onSettings) { Text(stringResource(R.string.mp_home_settings)) }
+        }) else null,
+    ) {
+        if (openedReport != null) {
+            val identity = runRepository.identity(openedReport.goal)
+            val snapshot = identity?.executionId?.let(repository::execution)
+            val original = identity?.caseId?.let(repository::case)
+            val revision = original?.revisions?.firstOrNull { it.version == identity?.caseVersion }
+            val evidence = remember(openedReport) { runRepository.failureEvidence(openedReport.id) }
+            WorkspaceReport(
+                openedReport, snapshot?.contract?.name ?: original?.current?.contract?.name,
+                snapshot?.environment ?: runRepository.environment(openedReport),
+                identity?.caseVersion?.takeUnless { identity.mode == TestRunMode.Exploration && original == null },
+                remember(openedReport) { runRepository.assertions(openedReport.id) },
+                evidence,
+                onTimeline = { onRunTimeline(openedReport.id) },
+                onRetest = if (original != null && revision != null && !original.archived && !runActive &&
+                    repository.project(original.projectId)?.archived == false) ({
+                    pendingRevision = original to revision
+                    error = null
+                }) else null,
+                onExplore = if (runActive || identity?.mode != TestRunMode.Regression) null else ({
+                    openExploration(snapshot?.contract?.command.orEmpty(), snapshot?.contract?.targetApp)
+                }),
+                onDraft = if (identity?.mode != TestRunMode.Exploration || openedReport.endedAtMs == null || snapshot == null) null else ({
+                    reviewDraft = TestCaseDraft.fromExploration(snapshot.contract, runRepository.events(openedReport.id), "case-${UUID.randomUUID()}")
+                    expectedText = ""
+                    draftInitialText = ""
+                    error = null
+                    if (reviewDraft == null) error = "这次探索没有可保存的有效操作。"
+                }),
+            )
+            error?.let { Text(it, style = MikaType.Caption, color = MikaTheme.colors.bad) }
+        } else
         when (section) {
         null -> {
-            Text(stringResource(R.string.test_workspace_intro), style = MikaType.Body, color = MikaTheme.colors.ink2)
+            GroupLabel(stringResource(R.string.mp_home_current_project))
             GroupCard {
-                ListRow(MikaIcons.Apps, stringResource(R.string.test_workspace_project), first = true, onClick = { section = TestWorkspaceSection.Projects }) { RowChevron() }
-                ListRow(MikaIcons.Lines, stringResource(R.string.test_workspace_suite), onClick = { section = TestWorkspaceSection.Suites }) { RowChevron() }
-                ListRow(MikaIcons.Check, stringResource(R.string.test_workspace_cases), onClick = { section = TestWorkspaceSection.Cases }) { RowChevron() }
-                ListRow(MikaIcons.Clock, stringResource(R.string.test_workspace_history), onClick = { section = TestWorkspaceSection.History; runs = runRepository.testRuns() }) { RowChevron() }
+                ProjectSelector(projects, selectedProjectId, ::selectProject)
+                selectedProject?.targetApp?.let {
+                    Text(it, Modifier.padding(start = 16.dp, bottom = 12.dp), style = MikaType.Caption, color = MikaTheme.colors.ink3)
+                }
             }
+            GroupLabel(stringResource(R.string.mp_home_prepare))
+            GroupCard {
+                ListRow(MikaIcons.Apps, stringResource(R.string.mp_home_manage_projects), first = true, onClick = { section = TestWorkspaceSection.Projects }) { RowChevron() }
+                ListRow(MikaIcons.Lines, stringResource(R.string.mp_home_suites), onClick = { section = TestWorkspaceSection.Suites }) { RowChevron() }
+                ListRow(MikaIcons.Check, stringResource(R.string.mp_home_cases), onClick = { refreshCases(); section = TestWorkspaceSection.Cases }) { RowChevron() }
+            }
+            GroupLabel(stringResource(R.string.mp_home_execute))
+            MikaButton(stringResource(R.string.mp_home_explore), { openExploration() }, Modifier.fillMaxWidth(), size = ButtonSize.Medium,
+                enabled = selectedProject != null && !runActive)
+            if (!phoneReady) TextButton(onClick = onPhoneSetup) { Text(stringResource(R.string.mp_home_phone_setup)) }
+            if (!modelReady) TextButton(onClick = onModels) { Text(stringResource(R.string.mp_home_model_setup)) }
+            GroupLabel(stringResource(R.string.mp_home_results))
+            GroupCard {
+                ListRow(MikaIcons.Clock, stringResource(R.string.mp_home_history), first = true, onClick = {
+                    historyProjectFilter = selectedProjectId
+                    section = TestWorkspaceSection.History
+                }) { RowChevron() }
+                ListRow(MikaIcons.Check, stringResource(R.string.mp_home_reports), onClick = {
+                    historyProjectFilter = selectedProjectId
+                    section = TestWorkspaceSection.Reports
+                }) { RowChevron() }
+            }
+            TextButton(onClick = onChat) { Text(stringResource(R.string.mp_home_chat)) }
             GroupCard {
                 ListRow(
                     null,
@@ -242,7 +419,7 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                             GroupLabel("最近运行")
                             projectRuns.forEach { run ->
                                 val result = run.judged ?: run.outcome ?: if (run.endedAtMs == null) "运行中" else "结果未知"
-                                TextButton(onClick = { historyProjectFilter = project.id; runs = projectRuns; section = TestWorkspaceSection.History }) {
+                                TextButton(onClick = { historyProjectFilter = project.id; runs = knownTestRuns; section = TestWorkspaceSection.Reports; reportId = run.id }) {
                                     Text("${DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(run.startedAtMs))} · $result · 报告")
                                 }
                             }
@@ -284,7 +461,7 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                 ProjectSelector(
                     projects = projects,
                     selectedProjectId = selectedProjectId,
-                    onSelect = { id -> selectedProjectId = id; selectedSuiteId = null; refreshCases() },
+                    onSelect = ::selectProject,
                 )
             MikaButton(stringResource(R.string.test_workspace_new_suite), onClick = { suiteEditorId = ""; suiteEditorName = ""; error = null }, size = ButtonSize.Small)
             }
@@ -301,7 +478,7 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                             Text(stringResource(R.string.test_workspace_suite_case_count, suiteCaseCount), style = MikaType.Hint, color = MikaTheme.colors.ink3)
                         }
                         TextButton(onClick = { suiteEditorId = suite.id; suiteEditorName = suite.name; error = null }) { Text(stringResource(R.string.test_workspace_edit)) }
-                        TextButton(enabled = suiteCases.isNotEmpty(), onClick = { pendingSuiteRun = suiteCases }) { Text("运行整套") }
+                        TextButton(enabled = suiteCases.isNotEmpty() && !runActive, onClick = { pendingSuiteRun = suiteCases }) { Text("运行整套") }
                         if (suite.id != TestCaseRepository.DEFAULT_SUITE) TextButton(enabled = suiteCaseCount == 0, onClick = { pendingSuiteDelete = suite.id }) { Text(stringResource(R.string.test_workspace_delete)) }
                     }
                 }
@@ -314,7 +491,7 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                     ProjectSelector(
                         projects = projects,
                         selectedProjectId = selectedProjectId,
-                        onSelect = { id -> selectedProjectId = id; selectedSuiteId = null; refreshCases() },
+                        onSelect = ::selectProject,
                     )
                 }
                 Column(Modifier.weight(1f)) {
@@ -374,16 +551,9 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                             if (!record.archived) {
                                 TextButton(onClick = { beginEdit(record) }) { Text(stringResource(R.string.test_workspace_edit)) }
                                 TextButton(onClick = { pendingMove = record; moveProjectId = record.projectId; moveSuiteId = record.suiteId }) { Text("移动") }
-                                TextButton(onClick = {
-                                    runCatching {
-                                        val revision = record.current
-                                        val receipt = executor.start(revision.contract, caseId = record.id, caseVersion = revision.version)
-                                        repository.recordExecution(record.id, revision.version, receipt.executionId, receipt.startedAtMs)
-                                        section = TestWorkspaceSection.History
-                                        scope.launch { delay(1_000); runs = runRepository.testRuns() }
-                                        error = null
-                                    }.onFailure { error = it.message }
-                                }) { Text(stringResource(R.string.test_workspace_run)) }
+                                TextButton(enabled = !runActive, onClick = { pendingRevision = record to record.current; error = null }) {
+                                    Text(stringResource(R.string.test_workspace_run))
+                                }
                             }
                             TextButton(onClick = { repository.duplicate(record.id); refreshCases() }) { Text(stringResource(R.string.test_workspace_duplicate)) }
                             TextButton(onClick = { repository.archive(record.id, !record.archived); refreshCases() }) {
@@ -407,11 +577,11 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                             val ordered = repository.orderedCases(record.projectId, record.suiteId)
                             val orderIndex = ordered.indexOfFirst { it.id == record.id }
                             Row {
-                                TextButton(enabled = orderIndex > 0, onClick = {
+                                TextButton(enabled = query.isBlank() && orderIndex > 0, onClick = {
                                     val ids = ordered.map { it.id }.toMutableList(); java.util.Collections.swap(ids, orderIndex, orderIndex - 1)
                                     repository.reorderSuiteCases(record.suiteId, ids); refreshCases()
                                 }) { Text("上移") }
-                                TextButton(enabled = orderIndex >= 0 && orderIndex < ordered.lastIndex, onClick = {
+                                TextButton(enabled = query.isBlank() && orderIndex >= 0 && orderIndex < ordered.lastIndex, onClick = {
                                     val ids = ordered.map { it.id }.toMutableList(); java.util.Collections.swap(ids, orderIndex, orderIndex + 1)
                                     repository.reorderSuiteCases(record.suiteId, ids); refreshCases()
                                 }) { Text("下移") }
@@ -435,14 +605,9 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                             record.revisions.asReversed().forEach { revision ->
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                     Text("v${revision.version} · ${DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(revision.savedAtMs))}", style = MikaType.Hint, color = MikaTheme.colors.ink3)
-                                    TextButton(onClick = {
-                                        runCatching {
-                                            val receipt = executor.start(revision.contract, caseId = record.id, caseVersion = revision.version)
-                                            repository.recordExecution(record.id, revision.version, receipt.executionId, receipt.startedAtMs)
-                                            section = TestWorkspaceSection.History
-                                            scope.launch { delay(1_000); runs = runRepository.testRuns() }
-                                        }.onFailure { error = it.message }
-                                    }) { Text(stringResource(R.string.test_workspace_run)) }
+                                    TextButton(enabled = !runActive && !record.archived, onClick = { pendingRevision = record to revision; error = null }) {
+                                        Text(stringResource(R.string.test_workspace_run))
+                                    }
                                 }
                             }
                         }
@@ -450,26 +615,27 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                 }
             }
         }
-        TestWorkspaceSection.History -> {
-            GroupLabel(stringResource(R.string.test_workspace_history))
+        TestWorkspaceSection.History, TestWorkspaceSection.Reports -> {
+            val visibleRuns = runs.filter { run ->
+                val projectId = runRepository.identity(run.goal)?.executionId?.let(repository::execution)?.projectId
+                    ?: TestCaseRepository.DEFAULT_PROJECT
+                (historyProjectFilter == null || projectId == historyProjectFilter) &&
+                    (section != TestWorkspaceSection.Reports || run.endedAtMs != null)
+            }
+            TextButton(onClick = { historyProjectFilter = if (historyProjectFilter == null) selectedProjectId else null }) {
+                Text(if (historyProjectFilter == null) stringResource(R.string.mp_home_project_only) else stringResource(R.string.mp_home_all_projects))
+            }
+            GroupLabel(if (section == TestWorkspaceSection.Reports) stringResource(R.string.mp_home_finished_runs) else stringResource(R.string.mp_home_history))
+            if (awaitingExecution != null && visibleRuns.none { runRepository.identity(it.goal)?.executionId == awaitingExecution }) {
+                Text(stringResource(R.string.mp_home_awaiting), style = MikaType.Caption)
+            }
             historyProjectFilter?.let { id -> Text("项目：${repository.project(id)?.name ?: "已删除项目"}", style = MikaType.Caption, color = MikaTheme.colors.ink3) }
-            if (runs.isEmpty()) EmptyNote(stringResource(R.string.test_workspace_no_runs))
-            else runs.forEach { run ->
+            if (visibleRuns.isEmpty()) EmptyNote(stringResource(R.string.test_workspace_no_runs))
+            else visibleRuns.forEach { run ->
                 val identity = runRepository.identity(run.goal)
                 val snapshot = identity?.executionId?.let(repository::execution)
                 val caseRecord = identity?.caseId?.let(repository::case)
-                val status = when {
-                    run.endedAtMs == null -> stringResource(R.string.test_workspace_running)
-                    run.verdict != null -> when (testRunResult(run)) {
-                        "pass" -> "断言通过"
-                        "fail" -> "断言失败"
-                        "cannot_verify" -> "待验证"
-                        else -> testRunResult(run)
-                    }
-                    run.judged != null -> run.judged
-                    run.outcome != null -> run.outcome
-                    else -> stringResource(R.string.test_workspace_result_unknown)
-                }
+                val status = workspaceRunStatus(run)
                 GroupCard {
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
                         Text(snapshot?.contract?.name ?: caseRecord?.current?.contract?.name ?: run.goal.substringBefore("\n\nRequired steps:").take(88), style = MikaType.BodyStrong, color = MikaTheme.colors.ink)
@@ -488,15 +654,19 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                             modifier = Modifier.padding(top = 3.dp),
                         )
                         (run.answerOrReason ?: run.verdict)?.let { Text(it, style = MikaType.Caption, color = MikaTheme.colors.ink2, modifier = Modifier.padding(top = 8.dp)) }
-                        Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            TextButton(onClick = {
+                        TextButton(onClick = { reportId = run.id; error = null }) { Text(stringResource(R.string.mp_home_view_report)) }
+                        if (run.endedAtMs == null && identity?.executionId != null) {
+                            TextButton(onClick = { onCancelRun(identity.executionId) }) { Text(stringResource(R.string.mp_home_stop)) }
+                        }
+                        FlowRow(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(enabled = run.endedAtMs != null, onClick = {
                                 runCatching {
                                     val archived = runRepository.archive(run.id)
                                     pendingReportFile = File(archived, "report.html")
                                     exportHtmlReport.launch("test-${run.id}.html")
                                 }.onFailure { error = it.message ?: "Report export failed" }
                             }) { Text("HTML") }
-                            TextButton(onClick = {
+                            TextButton(enabled = run.endedAtMs != null, onClick = {
                                 runCatching {
                                     val output = File(context.cacheDir, "test-${run.id}.zip")
                                     runRepository.archive(run.id)
@@ -504,7 +674,7 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
                                     exportZipReport.launch("test-${run.id}.zip")
                                 }.onFailure { error = it.message ?: "Report export failed" }
                             }) { Text("ZIP") }
-                            TextButton(onClick = {
+                            TextButton(enabled = run.endedAtMs != null, onClick = {
                                 runCatching {
                                     runRepository.archive(run.id)
                                     val output = File(context.cacheDir, "test-${run.id}.pdf")
@@ -520,6 +690,113 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
             MikaButton(stringResource(R.string.test_workspace_refresh), onClick = { runs = runRepository.testRuns() }, modifier = Modifier.fillMaxWidth(), kind = ButtonKind.Secondary, size = ButtonSize.Medium)
         }
         }
+    }
+
+    }
+
+    pendingRevision?.let { (record, revision) ->
+        val contract = revision.contract
+        val environment = TestRunEnvironment.read(context, contract.targetApp)
+        AlertDialog(
+            onDismissRequest = { pendingRevision = null },
+            title = { Text("运行 ${contract.name} · v${revision.version}") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("目标 App  ${environment.appPackage ?: "未设置"}")
+                    Text("已安装版本  ${environment.appVersion ?: "不可用"}")
+                    Text(environment.device)
+                    Text(if (phoneReady) "手机操作已就绪" else "手机操作未就绪")
+                    if (!modelReady) TextButton(onClick = { pendingRevision = null; onModels() }) { Text(stringResource(R.string.mp_home_model_setup)) }
+                    if (contract.assertions.isNotEmpty()) Text("断言  " + contract.assertions.joinToString("、") { it.description })
+                    error?.let { Text(it, color = MikaTheme.colors.bad) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = phoneReady && modelReady && environment.appVersion != null && !runActive, onClick = {
+                    startRun(contract, record, revision.version, TestRunMode.Regression)
+                }) { Text(stringResource(R.string.mp_home_fixed_run)) }
+            },
+            dismissButton = {
+                TextButton(enabled = phoneReady && modelReady && environment.appVersion != null && !runActive, onClick = {
+                    startRun(contract, record, revision.version, TestRunMode.Exploration)
+                }) { Text(stringResource(R.string.mp_home_ai_run)) }
+            },
+        )
+    }
+
+    if (explorationOpen) {
+        AlertDialog(
+            onDismissRequest = { explorationOpen = false },
+            title = { Text(stringResource(R.string.mp_home_explore)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(explorationTarget, { explorationTarget = it }, label = { Text(stringResource(R.string.mp_home_target_package)) }, singleLine = true)
+                    OutlinedTextField(explorationGoal, { explorationGoal = it }, label = { Text(stringResource(R.string.mp_home_explore_goal)) }, minLines = 3)
+                    if (!phoneReady) TextButton(onClick = { explorationOpen = false; onPhoneSetup() }) { Text(stringResource(R.string.mp_home_phone_setup)) }
+                    if (!modelReady) TextButton(onClick = { explorationOpen = false; onModels() }) { Text(stringResource(R.string.mp_home_model_setup)) }
+                    error?.let { Text(it, color = MikaTheme.colors.bad) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = phoneReady && modelReady && !runActive && explorationGoal.isNotBlank() && explorationTarget.isNotBlank(), onClick = {
+                    val id = "explore-${UUID.randomUUID()}"
+                    val contract = TestTaskContract(
+                        id = id, name = explorationGoal.trim().take(80), command = explorationGoal.trim(),
+                        targetApp = explorationTarget.trim(), modelPolicy = TestModelPolicy("mika-current", "mp-explore-v1"),
+                    )
+                    startRun(contract, null, 1, TestRunMode.Exploration)
+                }) { Text(stringResource(R.string.mp_home_start_exploration)) }
+            },
+            dismissButton = { TextButton(onClick = { explorationOpen = false }) { Text("取消") } },
+        )
+    }
+
+    reviewDraft?.let { draft ->
+        val selected = remember(draft) { androidx.compose.runtime.mutableStateListOf(*draft.steps.map { it.id }.toTypedArray()) }
+        AlertDialog(
+            onDismissRequest = { reviewDraft = null },
+            title = { Text(stringResource(R.string.mp_home_draft_review)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    draft.steps.forEach { step ->
+                        Row {
+                            androidx.compose.material3.Checkbox(step.id in selected, { chosen ->
+                                if (chosen) selected.add(step.id) else selected.remove(step.id)
+                            })
+                            Text(step.instruction, Modifier.padding(top = 12.dp))
+                        }
+                    }
+                    if (draft.steps.any { it.uiAction == null }) {
+                        Text(stringResource(R.string.mp_home_draft_missing_selectors))
+                    }
+                    OutlinedTextField(draftInitialText, { draftInitialText = it }, label = { Text(stringResource(R.string.mp_home_draft_start)) })
+                    OutlinedTextField(expectedText, { expectedText = it }, label = { Text(stringResource(R.string.mp_home_draft_expected)) })
+                    error?.let { Text(it, color = MikaTheme.colors.bad) }
+                }
+            },
+            confirmButton = { TextButton(enabled = selected.isNotEmpty() && expectedText.isNotBlank(), onClick = {
+                runCatching {
+                    val expected = expectedText.trim()
+                    val assertion = com.wangzan101.mika.core.automation.TestAssertionSpec("verify", com.wangzan101.mika.core.automation.TestAssertionKind.HARD, expected, expectedText = expected)
+                    val sourceProject = openedReport?.let { runRepository.identity(it.goal)?.executionId }?.let(repository::execution)?.projectId ?: selectedProjectId
+                    val destination = repository.suites(sourceProject).firstOrNull() ?: repository.createSuite(sourceProject, "常规")
+                    val steps = draft.steps.filter { it.id in selected }.toMutableList()
+                    val initial = draftInitialText.trim().takeIf(String::isNotEmpty)
+                    if (initial != null) {
+                        val firstTap = steps.indexOfFirst { it.uiAction == com.wangzan101.mika.core.automation.TestUiAction.Tap }
+                        require(firstTap >= 0) { "这次选择没有可配置页面前置条件的固定点击。" }
+                        steps[firstTap] = steps[firstTap].copy(beforeText = initial)
+                    }
+                    val saved = repository.createCase(draft.copy(steps = steps, assertions = listOf(assertion)), sourceProject, destination.id)
+                    reviewDraft = null
+                    selectProject(sourceProject)
+                    section = TestWorkspaceSection.Cases
+                    expandedCaseId = saved.id
+                    reportId = null
+                }.onFailure { error = it.message ?: "保存用例失败" }
+            }) { Text(stringResource(R.string.mp_home_draft_save)) } },
+            dismissButton = { TextButton(onClick = { reviewDraft = null }) { Text("取消") } },
+        )
     }
 
     if (editorOpen) {
@@ -687,36 +964,51 @@ fun TestWorkspaceScreen(context: Context, onBack: () -> Unit) {
             onDismissRequest = { pendingSuiteRun = null },
             title = { Text("运行整套用例") },
             text = { Text("将按保存顺序运行 ${suiteCases.size} 个用例。单项明确通过或失败后继续；状态未知或等待超时则停止。真实交易仍会按现有安全机制确认。") },
-            confirmButton = { TextButton(onClick = {
+            confirmButton = { TextButton(enabled = !runActive && phoneReady && modelReady, onClick = {
                 val casesToRun = suiteCases.toList()
                 pendingSuiteRun = null
+                batchRunning = true
+                historyProjectFilter = casesToRun.firstOrNull()?.projectId
                 section = TestWorkspaceSection.History
                 scope.launch {
+                    try {
                     for (case in casesToRun) {
+                        val current = repository.case(case.id)
+                        if (current == null || current.archived || current.projectId != case.projectId ||
+                            current.suiteId != case.suiteId || current.currentVersion != case.currentVersion) {
+                            error = "用例已变更，请重新选择要运行的套件。"
+                            break
+                        }
                         val project = repository.project(case.projectId) ?: break
                         if (project.archived) break
                         val revision = case.current
                         val receipt = try {
-                            executor.start(revision.contract, caseId = case.id, caseVersion = revision.version)
+                            val environment = TestRunEnvironment.read(context, revision.contract.targetApp)
+                            require(environment.appVersion != null) { "请先安装指定的测试 App。" }
+                            executor.start(revision.contract, caseId = case.id, caseVersion = revision.version, mode = TestRunMode.Regression) { pending ->
+                                repository.recordExecution(case.id, revision.version, pending.executionId, pending.startedAtMs, environment, TestRunMode.Regression)
+                            }
                         } catch (failure: Exception) {
                             error = failure.message
                             break
                         }
-                        repository.recordExecution(case.id, revision.version, receipt.executionId, receipt.startedAtMs)
                         var completed: com.wangzan101.mika.core.record.RunSummary? = null
                         val deadline = System.currentTimeMillis() + 10 * 60 * 1000L
                         while (completed == null && System.currentTimeMillis() < deadline) {
                             delay(500)
                             completed = runRepository.testRuns().firstOrNull { runRepository.identity(it.goal)?.executionId == receipt.executionId && it.endedAtMs != null }
                         }
-                        val result = completed?.outcome.orEmpty().lowercase()
-                        val known = result == "succeeded" || result == "failed"
+                        val result = completed?.let(::testRunResult)
+                        val known = result == "pass" || result == "fail"
                         if (!known) {
                             error = "整套运行已停止：用例 ${case.current.contract.name} 状态未知或等待超时。"
                             break
                         }
                     }
                     runs = runRepository.testRuns()
+                    } finally {
+                        batchRunning = false
+                    }
                 }
             }) { Text("确认运行") } },
             dismissButton = { TextButton(onClick = { pendingSuiteRun = null }) { Text(stringResource(R.string.test_workspace_cancel)) } },

@@ -75,7 +75,7 @@ fun CompletedRunTestCasePrompt(vm: ChatViewModel) {
                                 val contract = TestCaseDraft.fromRun(goal, activities, "captured-${UUID.randomUUID()}")
                                     ?: return@withContext false
                                 TestTaskContracts.requireValid(contract)
-                                val saved = TestCaseRepository(File(context.filesDir, "test-case-repository")).createCase(contract)
+                                val saved = TestCaseRepository.shared(context).createCase(contract)
                                 // Saving the contract succeeds even when route evidence is not ready or replay is unsafe.
                                 runCatching {
                                     TestReplayRuntime.learning(context).capture(saved.id, saved.currentVersion, runId)

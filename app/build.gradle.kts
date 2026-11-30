@@ -102,7 +102,7 @@ android {
         // Test workspace build: keeps every Mika capability but installs beside the official package.
         create("workspace") {
             initWith(getByName("debug"))
-            applicationIdSuffix = ".test"
+            applicationIdSuffix = if (providers.gradleProperty("mpPreviewInstall").isPresent) ".test.preview" else ".test"
             versionNameSuffix = "-mp.$mpVersionCode"
             signingConfig = if (mpKeystorePath.isNullOrBlank()) signingConfigs.getByName("debug") else signingConfigs.getByName("mpRelease")
             resValue("string", "app_name", "MP工作台")

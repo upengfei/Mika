@@ -1,0 +1,82 @@
+name: MP workspace upstream candidate
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Mika 稳定标签。留空查询最新稳定版本
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mp-upstream-candidate
+  cancel-in-progress: true
+
+jobs:
+  candidate:
+    if: github.ref == 'refs/heads/mp-workspace'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve Mika tag and prepare integration candidate
+        id: candidate
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          tag="$UPSTREAM_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(curl -fsSL --max-time 30 https://api.github.com/repos/wangzan101/Mika/releases/latest | jq -er '.tag_name')
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Use a stable Mika release tag such as v0.1.52."
+            exit 1
+          fi
+          git fetch --no-tags https://github.com/wangzan101/Mika.git "refs/tags/$tag"
+          upstream=$(git rev-parse 'FETCH_HEAD^{commit}')
+          printf 'MP 基线：`%s`\n\nMika 候选：`%s` · `%s`\n\n' "$(git rev-parse HEAD)" "$tag" "$upstream" >> "$GITHUB_STEP_SUMMARY"
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "该版本已纳入 MP。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! git -c user.name="Mika candidate" -c user.email="candidate@example.invalid" merge --no-commit --no-ff "$upstream"; then
+            {
+              echo "候选需要处理合并冲突："
+              git diff --name-only --diff-filter=U
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          printf 'ready=true\n' >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-java@v4
+        if: steps.candidate.outputs.ready == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        if: steps.candidate.outputs.ready == 'true'
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;35.0.0"
+      - name: Verify candidate on CI
+        if: steps.candidate.outputs.ready == 'true'
+        run: bash tools/ci/gradle-with-network-retry.sh -Pkotlin.daemon.jvmargs=-Xmx4g :core:test :app:testDebugUnitTest :app:assembleWorkspace
+      - name: Validate MP workspace startup
+        if: steps.candidate.outputs.ready == 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          script: bash tools/ci/mp-workspace-smoke.sh app/build/outputs/apk/workspace/app-workspace.apk
+      - uses: actions/upload-artifact@v4
+        if: steps.candidate.outputs.ready == 'true'
+        with:
+          name: mp-upstream-candidate
+          path: app/build/outputs/apk/workspace/app-workspace.apk
+          if-no-files-found: error

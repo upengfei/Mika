@@ -28,31 +28,49 @@ object TestReplayRuntime {
     suspend fun fastPolicy(
         context: Context, goal: String, tools: ToolDispatcher, sink: RunSink, model: ChatModel, vision: ChatModel?,
     ): TestFastReplay {
-        val prepared = withContext(Dispatchers.IO) {
-            runCatching {
-                val identity = parseTestRunIdentity(goal) ?: return@runCatching null
-                val version = identity.caseVersion ?: return@runCatching null
-                val revision = TestCaseRepository(File(context.filesDir, "test-case-repository")).case(identity.caseId)
-                    ?.revisions?.firstOrNull { it.version == version } ?: return@runCatching null
-                val bound = TestRouteBindingStore(File(context.filesDir, "test-route-bindings.json")).routeId(identity.caseId, version)
-                    ?: return@runCatching null
-                val executionId = Regex("(?m)^Test execution id: ([A-Za-z0-9-]+)$").find(goal)?.groupValues?.get(1) ?: return@runCatching null
-                val expected = TestExecutionService { _, _ -> }.goal(revision.contract, identity.caseId, version, executionId, bound)
-                if (goal.trimEnd() != expected.trimEnd()) return@runCatching null
-                val route = FileRouteStore.shared(context).all().firstOrNull { it.id == bound && !it.disabled } ?: return@runCatching null
-                revision.contract to route
-            }.getOrNull()
+        val identity = parseTestRunIdentity(goal)
+        val repository = withContext(Dispatchers.IO) { TestCaseRepository.shared(context) }
+        val snapshot = identity?.executionId?.let(repository::execution)
+            ?.takeIf { it.caseId == identity.caseId && it.caseVersion == identity.caseVersion && it.mode == identity.mode }
+        val contract = snapshot?.contract ?: identity?.takeIf { it.mode == null }?.let { test ->
+            repository.case(test.caseId)?.revisions?.firstOrNull { it.version == test.caseVersion }?.contract
         }
-        return TestFastReplay(goal, prepared?.first, prepared?.second?.id, prepared?.second,
+        val requestedRoute = Regex("(?m)^Test route id: ([A-Za-z0-9_-]+)$").find(goal)?.groupValues?.get(1)
+        val exact = contract != null && identity?.caseVersion != null && identity.executionId != null &&
+            TestExecutionService { _, _ -> }.goal(contract, identity.caseId, identity.caseVersion,
+                identity.executionId, requestedRoute, identity.mode).trimEnd() == goal.trimEnd()
+        val bound = if (exact && requestedRoute != null) {
+            withContext(Dispatchers.IO) {
+                val currentBinding = TestRouteBindingStore(File(context.filesDir, "test-route-bindings.json"))
+                    .routeId(identity.caseId, identity.caseVersion)
+                FileRouteStore.shared(context).all().firstOrNull { it.id == requestedRoute && it.id == currentBinding && !it.disabled }
+            }
+        } else null
+        val authored = contract?.takeIf { exact && snapshot?.mode == TestRunMode.Regression }?.let { spec ->
+            buildExplicitRegression(spec, goal, tools.index) { pkg ->
+                snapshot?.environment?.appVersion?.takeIf { it == installedVersion(context, pkg) }
+            }
+        }
+        return TestFastReplay(goal, contract.takeIf { exact }, bound?.id, bound,
+            trustedMode = snapshot?.mode,
+            authored = authored,
             currentVersion = { pkg -> installedVersion(context, pkg) },
             verify = { end -> verify(context, goal, end, tools, sink, model, vision) as TaskState.Succeeded },
         )
     }
 
+    fun authorizedTarget(context: Context, goal: String): String? {
+        val identity = parseTestRunIdentity(goal) ?: return null
+        if (identity.mode == null) return null
+        val snapshot = identity.executionId?.let(TestCaseRepository.shared(context)::execution) ?: return null
+        if (snapshot.mode != identity.mode || snapshot.caseId != identity.caseId || snapshot.caseVersion != identity.caseVersion) return null
+        return snapshot.contract.targetApp
+    }
+
     fun learning(context: Context, tools: ToolIndex = knownTools()): TestRouteLearning {
         val runs = RunStore(context)
         return TestRouteLearning(
-            repository = { TestCaseRepository(File(context.filesDir, "test-case-repository")) },
+            repository = { TestCaseRepository.shared(context) },
             bindings = TestRouteBindingStore(File(context.filesDir, "test-route-bindings.json")),
             routes = FileRouteStore.shared(context),
             summary = runs::summary, events = runs::events, append = runs::append,
@@ -68,16 +86,20 @@ object TestReplayRuntime {
     ): TaskState {
         if (BuildConfig.BUILD_TYPE != "workspace" || end !is TaskState.Succeeded) return end
         val identity = parseTestRunIdentity(goal) ?: return end
+        if (identity.mode == TestRunMode.Exploration && identity.caseId.startsWith("explore-")) return end
         return try {
-            val revision = withContext(Dispatchers.IO) {
-                TestCaseRepository(File(context.filesDir, "test-case-repository")).case(identity.caseId)
-                    ?.revisions?.firstOrNull { it.version == identity.caseVersion }
+            val contract = withContext(Dispatchers.IO) {
+                val repository = TestCaseRepository.shared(context)
+                val saved = identity.executionId?.let(repository::execution)
+                    ?.takeIf { it.caseId == identity.caseId && it.caseVersion == identity.caseVersion }
+                saved?.contract ?: repository.case(identity.caseId)
+                    ?.revisions?.firstOrNull { it.version == identity.caseVersion }?.contract
             } ?: return end.copy(verified = false, reviewed = true, note = "用例版本不可用，无法验证断言", unconfirmed = end.unconfirmed + "用例版本不可用")
-            if (revision.contract.assertions.isEmpty()) return end
+            if (contract.assertions.isEmpty()) return end
             val verifier = Verifier(model, vision, BitmapImageOps)
             val evidence = tools.evidence(withImage = true)
             val result = TestAssertionVerifier({ g, c, a, e -> verifier.verify(g, c, a, e) })
-                .verify(revision.contract, identity.caseId, revision.version, goal, end.answer, evidence)
+                .verify(contract, identity.caseId, identity.caseVersion ?: 1, goal, end.answer, evidence)
             val shotId = if (evidence.freshImage != null && !evidence.protected) VERIFICATION_SCREENSHOT else null
             shotId?.let { sink.media(it, requireNotNull(evidence.freshImage)) }
             val details = Json.parseToJsonElement(result.event.detailJson).jsonObject
@@ -96,11 +118,7 @@ object TestReplayRuntime {
         }
     }
 
-    private fun installedVersion(context: Context, pkg: String): String? = runCatching {
-        context.packageManager.getPackageInfo(pkg, 0).let { info ->
-            info.versionName?.takeIf { it.isNotBlank() }?.let { "$it#${info.longVersionCode}" }
-        }
-    }.getOrNull()
+    private fun installedVersion(context: Context, pkg: String): String? = TestRunEnvironment.read(context, pkg).appVersion
 
     private const val VERIFICATION_SCREENSHOT = 999999
 }
