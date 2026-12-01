@@ -84,6 +84,7 @@ import com.wangzan101.mika.ui.theme.systemBarsFor
 class MainActivity : ComponentActivity() {
     private lateinit var monitor: SystemStatusMonitor
     private var requestedConversation by mutableStateOf<String?>(null)
+    private var requestedExploration by mutableStateOf<String?>(null)
     private var requestedCalls by mutableStateOf(false)
     private var requestedCallHistoryId by mutableStateOf<String?>(null)
     private var openTeach by mutableStateOf(false)
@@ -111,6 +112,7 @@ class MainActivity : ComponentActivity() {
             (application as MikaApp).chat.cancelPendingSharedDraft()
         }
         requestedConversation = intent.getStringExtra(EXTRA_OPEN_CONVERSATION)
+        requestedExploration = takeExploration(intent)
         requestedCalls = intent.getBooleanExtra(EXTRA_OPEN_CALLS, false)
         requestedCallHistoryId = intent.getStringExtra(EXTRA_CALL_HISTORY_ID)
         takeTeach(intent)
@@ -145,6 +147,8 @@ class MainActivity : ComponentActivity() {
                         },
                         openTeach = openTeach,
                         onTeachOpened = { openTeach = false },
+                        requestedExploration = requestedExploration,
+                        onExplorationOpened = { requestedExploration = null },
                     )
                 }
             }
@@ -157,6 +161,7 @@ class MainActivity : ComponentActivity() {
         val app = application as MikaApp
         shareJob?.cancel()
         requestedConversation = intent.getStringExtra(EXTRA_OPEN_CONVERSATION)
+        requestedExploration = takeExploration(intent)
         requestedCalls = intent.getBooleanExtra(EXTRA_OPEN_CALLS, false)
         requestedCallHistoryId = intent.getStringExtra(EXTRA_CALL_HISTORY_ID)
         if (requestedConversation != null || intent.getBooleanExtra(EXTRA_OPEN_TEACH, false)) {
@@ -332,8 +337,13 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(EXTRA_OPEN_TEACH)
     }
 
+    private fun takeExploration(intent: Intent): String? = intent.getStringExtra(EXTRA_OPEN_EXPLORATION).also {
+        intent.removeExtra(EXTRA_OPEN_EXPLORATION)
+    }
+
     companion object {
         const val EXTRA_OPEN_CONVERSATION = "open_conversation"
+        internal const val EXTRA_OPEN_EXPLORATION = "open_test_exploration"
         const val EXTRA_OPEN_CALLS = "open_calls"
         const val EXTRA_CALL_HISTORY_ID = "call_history_id"
         const val EXTRA_OPEN_TEACH = "open_teach"
@@ -376,6 +386,8 @@ private fun MikaRoot(
     onSharedDraftOpened: (Boolean, SharedDraft) -> Unit,
     openTeach: Boolean,
     onTeachOpened: () -> Unit,
+    requestedExploration: String?,
+    onExplorationOpened: () -> Unit,
 ) {
     val context = LocalContext.current
     var focusedCallHistoryId by remember { mutableStateOf<String?>(null) }
@@ -419,6 +431,9 @@ private fun MikaRoot(
     val updateState by app.updates.state.collectAsState()
     val autoUpdate by app.automaticUpdates.enabled.collectAsState()
     val readyUpdate by app.automaticUpdates.ready.collectAsState()
+    LaunchedEffect(requestedExploration) {
+        if (workspace && requestedExploration != null) nav.home()
+    }
     LaunchedEffect(requestedConversation) {
         if (requestedConversation != null) {
             if (requestedConversation == "personal-main") nav.show(Route.Personal)
@@ -754,18 +769,18 @@ private fun MikaRoot(
         Route.TestWorkspace -> screenStates.SaveableStateProvider(Route.TestWorkspace.name) {
             TestWorkspaceScreen(
                 context = context,
+                taskState = app.taskState,
+                takeoverQueue = app.resources.takeoverQueue,
                 phoneReady = check.phoneReady,
                 modelReady = hasMain,
+                requestedExploration = requestedExploration,
+                onExplorationOpened = onExplorationOpened,
                 onModels = { nav.push(Route.Models) },
-                onCancelRun = { executionId ->
-                    app.taskState.runs.value.firstOrNull { it.goal.lineSequence().any { line -> line == "Test execution id: $executionId" } }?.cancel()
-                },
                 onBack = back,
                 onChat = nav::reset,
                 onSettings = { nav.push(Route.Settings) },
                 onPhoneSetup = { nav.push(Route.PhoneSetup) },
                 onRunTimeline = { id -> runId = id; nav.push(Route.Run) },
-                hasActiveTask = app.taskState.activeConversations.collectAsState().value.isNotEmpty(),
             )
         }
         Route.Screens -> ScreensScreen(app.taskState, onBack = back, onOpenConversation = {

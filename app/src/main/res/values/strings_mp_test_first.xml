@@ -32,6 +32,11 @@
     <string name="task_test_target_timeout" translatable="false">两轮等待后仍无法确认目标应用。继续前请先查看应用当前页面。</string>
     <string name="task_test_target_changed" translatable="false">检测到其他应用窗口（%1$s），测试已停止。</string>
     <string name="mp_home_view_report" translatable="false">查看报告</string>
+    <string name="mp_history_delete" translatable="false">删除记录</string>
+    <string name="mp_history_delete_title" translatable="false">删除这条运行记录？</string>
+    <string name="mp_history_delete_message" translatable="false">这条记录及应用内保存的报告和截图将被删除，无法恢复。已保存的测试用例和导出的文件仍可使用。</string>
+    <string name="mp_history_delete_running" translatable="false">测试正在运行，请先停止测试。</string>
+    <string name="mp_history_delete_failed" translatable="false">未能删除运行记录，请重试。</string>
     <string name="mp_home_stop" translatable="false">停止测试</string>
     <string name="mp_home_fixed_run" translatable="false">固定回归</string>
     <string name="mp_home_ai_run" translatable="false">用 AI 执行</string>
@@ -45,6 +50,13 @@
     <string name="mp_explore_target_unavailable" translatable="false">当前设备无法启动 %1$s，请选择其他应用。</string>
     <string name="mp_home_explore_goal" translatable="false">测试目标与停止条件</string>
     <string name="mp_home_start_exploration" translatable="false">开始探索</string>
+    <string name="mp_explore_observation" translatable="false">AI 探索观察</string>
+    <string name="mp_explore_watch" translatable="false">查看实时画面</string>
+    <string name="mp_explore_waiting_screen" translatable="false">正在打开被测应用…</string>
+    <string name="mp_explore_preview_unavailable" translatable="false">当前暂无可显示的画面</string>
+    <string name="mp_explore_on_main_screen" translatable="false">被测应用已交到手机主屏</string>
+    <string name="mp_explore_handed_over_preview" translatable="false">处理完后，通过悬浮胶囊、通知或本页交还给 Shike。</string>
+    <string name="mp_explore_report_preparing" translatable="false">正在生成运行报告…</string>
     <string name="mp_home_draft_review" translatable="false">审核探索用例</string>
     <string name="mp_home_draft_missing_selectors" translatable="false">部分操作缺少固定定位，可先由 AI 执行，或导出用例补充结构化步骤。</string>
     <string name="mp_home_draft_start" translatable="false">首次操作前应出现的文字（可选）</string>

@@ -22,6 +22,8 @@ import android.util.Log
 import android.widget.Toast
 import com.wangzan101.mika.core.action.ConfirmChoice
 import com.wangzan101.mika.R
+import com.wangzan101.mika.BuildConfig
+import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.chat.ConversationTitler
 import com.wangzan101.mika.memory.MemoryRuntime
@@ -49,6 +51,7 @@ import com.wangzan101.mika.core.run.Attendance
 import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.takeover.Takeover
 import com.wangzan101.mika.takeover.TakeoverActivity
+import com.wangzan101.mika.testworkspace.explorationExecutionId
 import com.wangzan101.mika.ui.MainActivity
 import com.wangzan101.mika.ui.ScreenCopy
 import com.wangzan101.mika.ui.StatusCopy
@@ -758,7 +761,7 @@ class TaskService : Service() {
             .setStyle(Notification.BigTextStyle().bigText(text + warning))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setContentIntent(openApp())
+            .setContentIntent(openRun(run))
         val active = center.running().size
         if (active >= 2) b.setSubText(trPlural(R.plurals.task_active, active))
         when (state) {
@@ -800,7 +803,7 @@ class TaskService : Service() {
         val quiet = (application as com.wangzan101.mika.MikaApp).capsule.showing.value
         if (state is TaskState.WaitingConfirmation) {
             return ConfirmationNotifier.build(
-                this, CHANNEL_ATTENTION, state, TaskService::class.java, ACTION_APPROVE, ACTION_DECLINE, openApp(),
+                this, CHANNEL_ATTENTION, state, TaskService::class.java, ACTION_APPROVE, ACTION_DECLINE, openRun(run),
                 codeOffset = SLOT_STRIDE * run.slot, runExtra = EXTRA_RUN to run.key, quiet = quiet,
             )
         }
@@ -829,7 +832,7 @@ class TaskService : Service() {
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setCategory(Notification.CATEGORY_REMINDER)
             .setOnlyAlertOnce(true) // 同一次等待里换按钮不再响铃;离开等待时撤掉,下一次会重新提醒
-            .setContentIntent(openApp())
+            .setContentIntent(openRun(run))
         if (quiet) b.alertQuietly()
         when (state) {
             is TaskState.WaitingTakeover -> takeoverActions(run).forEach(b::addAction)
@@ -945,6 +948,8 @@ class TaskService : Service() {
 
     private fun openApp(threadId: String? = null) = openApp(this, threadId)
 
+    private fun openRun(run: TaskRun): PendingIntent = openApp(this, explorationId = workspaceExplorationId(run.goal))
+
     override fun onDestroy() {
         scope.cancel()
         // 服务没了就撑不住进程:留着的那一页如实关掉,对话里记下
@@ -975,15 +980,21 @@ class TaskService : Service() {
             CHANNEL_IMPORTANCE.forEach { (id, importance) -> nm.createNotificationChannel(NotificationChannel(id, names.getValue(id), importance)) }
         }
 
-        internal fun openApp(context: Context, threadId: String? = null): PendingIntent = PendingIntent.getActivity(
-            context, threadId?.hashCode() ?: 0, openAppIntent(context, threadId),
+        internal fun openApp(context: Context, threadId: String? = null, explorationId: String? = null): PendingIntent = PendingIntent.getActivity(
+            context, (explorationId ?: threadId)?.hashCode() ?: 0, openAppIntent(context, threadId, explorationId),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        /** 打开 Mika;给了 [threadId] 时直接到那个对话。通知和悬浮胶囊共用。 */
-        internal fun openAppIntent(context: Context, threadId: String? = null): Intent = Intent(context, MainActivity::class.java)
+        /** 通知和悬浮胶囊共用。探索直接打开该次执行，其他任务沿用对话入口。 */
+        internal fun openAppIntent(context: Context, threadId: String? = null, explorationId: String? = null): Intent = Intent(context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .apply { if (threadId != null) putExtra(MainActivity.EXTRA_OPEN_CONVERSATION, threadId) }
+            .apply {
+                if (explorationId != null) putExtra(MainActivity.EXTRA_OPEN_EXPLORATION, explorationId)
+                else if (threadId != null) putExtra(MainActivity.EXTRA_OPEN_CONVERSATION, threadId)
+            }
+
+        internal fun workspaceExplorationId(goal: String): String? =
+            if (BuildConfig.BUILD_TYPE == "workspace") explorationExecutionId(goal) else null
 
         /** 并行时结果通知的下一个编号(循环使用)。 */
         internal fun nextResultId() = ID_RESULT_FIRST + resultCount.getAndIncrement() % RESULT_IDS
@@ -992,15 +1003,21 @@ class TaskService : Service() {
         internal fun notifyDelivery(context: Context, delivery: Delivery, resultId: Int, scheduled: Boolean = false): SendOutcome {
             val nm = context.getSystemService(NotificationManager::class.java)
             when (delivery) {
-                is Delivery.Result -> nm.notify(resultId, Notification.Builder(context, CHANNEL_RESULT)
-                    .setSmallIcon(R.drawable.ic_notification)
-                    .setContentTitle(delivery.title)
-                    .setContentText(delivery.text)
-                    .setStyle(Notification.BigTextStyle().bigText(delivery.text))
-                    .setContentIntent(openApp(context, delivery.threadId))
-                    .setAutoCancel(true)
-                    .apply { if (scheduled) applyScheduledQuietHours(context) }
-                    .build())
+                is Delivery.Result -> {
+                    val explorationId = delivery.id.takeIf { BuildConfig.BUILD_TYPE == "workspace" && it.startsWith("result:") }
+                        ?.removePrefix("result:")?.let { id ->
+                            (context.applicationContext as MikaApp).runStore.get(RunId(id))?.goal?.let(::workspaceExplorationId)
+                        }
+                    nm.notify(resultId, Notification.Builder(context, CHANNEL_RESULT)
+                        .setSmallIcon(R.drawable.ic_notification)
+                        .setContentTitle(delivery.title)
+                        .setContentText(delivery.text)
+                        .setStyle(Notification.BigTextStyle().bigText(delivery.text))
+                        .setContentIntent(openApp(context, delivery.threadId, explorationId))
+                        .setAutoCancel(true)
+                        .apply { if (scheduled) applyScheduledQuietHours(context) }
+                        .build())
+                }
                 is Delivery.Notice -> nm.notify(nextResultId(), Notification.Builder(context, CHANNEL_RESULT)
                     .setSmallIcon(R.drawable.ic_notification).setContentTitle(context.getString(R.string.app_name))
                     .setContentText(delivery.text).setContentIntent(openApp(context, delivery.threadId)).setAutoCancel(true)

@@ -29,6 +29,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,6 +38,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wangzan101.mika.R
 import com.wangzan101.mika.cap.phone.a11y.launchableApps
 import com.wangzan101.mika.core.automation.TestModelPolicy
@@ -81,6 +84,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.wangzan101.mika.task.TriggerRuntime
+import com.wangzan101.mika.task.TaskCenterState
+import com.wangzan101.mika.task.TaskService
+import com.wangzan101.mika.takeover.TakeoverQueue
+import com.wangzan101.mika.testworkspace.explorationExecutionId
 
 private enum class TestWorkspaceSection { Projects, Suites, Cases, History, Reports }
 
@@ -88,30 +95,47 @@ private enum class TestWorkspaceSection { Projects, Suites, Cases, History, Repo
 @Composable
 fun TestWorkspaceScreen(
     context: Context,
+    taskState: TaskCenterState,
+    takeoverQueue: TakeoverQueue,
     phoneReady: Boolean,
     modelReady: Boolean,
-    hasActiveTask: Boolean,
+    requestedExploration: String?,
+    onExplorationOpened: () -> Unit,
     onBack: () -> Unit,
     onChat: () -> Unit,
     onSettings: () -> Unit,
     onModels: () -> Unit,
-    onCancelRun: (String) -> Unit,
     onPhoneSetup: () -> Unit,
     onRunTimeline: (String) -> Unit,
 ) {
     var section by rememberSaveable { mutableStateOf<TestWorkspaceSection?>(null) }
     var reportId by rememberSaveable { mutableStateOf<String?>(null) }
+    var observedExecution by rememberSaveable { mutableStateOf<String?>(null) }
     fun back() {
         when {
+            observedExecution != null -> observedExecution = null
             reportId != null -> reportId = null
             section != null -> section = null
             else -> onBack()
         }
     }
-    BackHandler(section != null || reportId != null, onBack = ::back)
+    BackHandler(section != null || reportId != null || observedExecution != null, onBack = ::back)
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val activeTasks by taskState.runs.collectAsState()
+    val hasActiveTask = activeTasks.isNotEmpty()
+    val exploringTasks = remember(activeTasks) {
+        activeTasks.mapNotNull { task -> explorationExecutionId(task.goal)?.let { it to task } }.toMap()
+    }
     val repository = remember(context) { TestCaseRepository.shared(context) }
     val runRepository = remember(context) {
         TestRunRepository(RunStore(context), File(context.filesDir, "test-reports"), repository::execution)
+    }
+    fun isRunning(run: RunSummary): Boolean = taskState.runs.value.any { task ->
+        task.runId.value == run.id || (task.runId.value == null && task.goal == run.goal)
+    }
+    fun stop(executionId: String) {
+        taskState.runs.value.firstOrNull { runRepository.identity(it.goal)?.executionId == executionId }
+            ?.let { TaskService.cancel(context, it.key) }
     }
     val executor = remember(context) { TestExecutionService(context) }
     val scope = rememberCoroutineScope()
@@ -124,6 +148,10 @@ fun TestWorkspaceScreen(
     var cases by remember { mutableStateOf(repository.search(projectId = selectedProjectId)) }
     val replayStates = rememberTestCaseReplayStates(if (section == TestWorkspaceSection.Cases) cases else emptyList())
     var runs by remember { mutableStateOf(runRepository.testRuns()) }
+    var pendingRunDelete by rememberSaveable { mutableStateOf<String?>(null) }
+    var deletingRun by remember { mutableStateOf(false) }
+    var runDeleteError by remember { mutableStateOf<Int?>(null) }
+    var historyRevision by remember { mutableStateOf(0) }
     var query by rememberSaveable { mutableStateOf("") }
     var showArchived by rememberSaveable { mutableStateOf(false) }
     var showArchivedProjects by remember { mutableStateOf(false) }
@@ -202,6 +230,13 @@ fun TestWorkspaceScreen(
         refreshCases()
     }
 
+    fun observe(executionId: String) {
+        reportId = null
+        section = TestWorkspaceSection.History
+        observedExecution = executionId
+        error = null
+    }
+
     fun startRun(contract: TestTaskContract, case: ManagedTestCase?, version: Int, mode: TestRunMode) {
         runCatching {
             val environment = TestRunEnvironment.read(context, contract.targetApp)
@@ -222,6 +257,7 @@ fun TestWorkspaceScreen(
             reportId = null
             section = TestWorkspaceSection.History
             awaitingExecution = receipt.executionId
+            if (mode == TestRunMode.Exploration) observe(receipt.executionId)
         }.onFailure { error = it.message ?: "无法开始测试" }
     }
 
@@ -241,27 +277,57 @@ fun TestWorkspaceScreen(
         }
         refreshCases()
     }
-    LaunchedEffect(section, awaitingExecution, hasActiveTask, batchRunning) {
+    LaunchedEffect(requestedExploration) {
+        requestedExploration?.let { id ->
+            explorationOpen = false
+            repository.execution(id)?.let { historyProjectFilter = it.projectId }
+            observe(id)
+            onExplorationOpened()
+        }
+    }
+    LaunchedEffect(section, awaitingExecution, observedExecution, activeTasks, batchRunning, historyRevision) {
         val execution = awaitingExecution
-        if (execution == null && section !in setOf(null, TestWorkspaceSection.History, TestWorkspaceSection.Reports)) return@LaunchedEffect
+        val observing = observedExecution
+        val revision = historyRevision
+        if (execution == null && observing == null && section != null &&
+            section != TestWorkspaceSection.History && section != TestWorkspaceSection.Reports) return@LaunchedEffect
         val deadline = System.currentTimeMillis() + 20_000
         do {
-            runs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runRepository.testRuns() }
-            if (execution != null) {
-                val mine = runs.firstOrNull { runRepository.identity(it.goal)?.executionId == execution }
+            val latest = withContext(Dispatchers.IO) { runRepository.testRuns() }
+            if (revision != historyRevision) return@LaunchedEffect
+            runs = latest
+            if (observing != null && observedExecution == observing) {
+                val mine = runs.firstOrNull { explorationExecutionId(it.goal) == observing }
                 if (mine?.endedAtMs != null) {
-                    awaitingExecution = null
-                    reportId = mine.id
+                    observedExecution = null
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) reportId = mine.id
+                    if (awaitingExecution == observing) awaitingExecution = null
                     break
                 }
-                if (!hasActiveTask && System.currentTimeMillis() >= deadline) {
+                if (exploringTasks[observing] == null && System.currentTimeMillis() >= deadline) {
+                    observedExecution = null
+                    if (awaitingExecution == observing) awaitingExecution = null
+                    error = if (mine == null) "未收到测试运行记录，请检查设备与模型设置。" else "探索已中断，可以在运行记录中查看已采集的信息。"
+                    break
+                }
+            }
+            if (execution != null) {
+                val mine = runs.firstOrNull { runRepository.identity(it.goal)?.executionId == execution }
+                val isExploration = repository.execution(execution)?.mode == TestRunMode.Exploration
+                if (mine?.endedAtMs != null) {
+                    awaitingExecution = null
+                    if (!isExploration && observedExecution == null) reportId = mine.id
+                    break
+                }
+                val taskStillRunning = if (isExploration) exploringTasks[execution] != null else hasActiveTask
+                if (!taskStillRunning && System.currentTimeMillis() >= deadline) {
                     awaitingExecution = null
                     error = "未收到测试运行记录，请检查设备与模型设置。"
                     break
                 }
             }
             delay(1_000)
-        } while (execution != null || hasActiveTask || batchRunning)
+        } while (execution != null || observing != null || hasActiveTask || batchRunning)
     }
 
     fun beginEdit(record: ManagedTestCase?) {
@@ -313,6 +379,14 @@ fun TestWorkspaceScreen(
         pendingReportFile = null
     }
 
+    observedExecution?.let { id ->
+        val snapshot = remember(id) { repository.execution(id) }
+        key(id) {
+            ExplorationObservationScreen(snapshot, exploringTasks[id], takeoverQueue, onBack = ::back)
+        }
+        return
+    }
+
     val pageTitle = when (section) {
         TestWorkspaceSection.Projects -> stringResource(R.string.test_workspace_project)
         TestWorkspaceSection.Suites -> stringResource(R.string.test_workspace_suite)
@@ -322,6 +396,10 @@ fun TestWorkspaceScreen(
         null -> stringResource(R.string.drawer_test_workspace)
     }
     val openedReport = runs.firstOrNull { it.id == reportId }
+    fun requestRunDelete(id: String) {
+        runDeleteError = null
+        pendingRunDelete = id
+    }
     key(section, reportId) {
     SubPage(
         if (openedReport == null) pageTitle else stringResource(R.string.mp_home_report),
@@ -360,6 +438,11 @@ fun TestWorkspaceScreen(
                     if (reviewDraft == null) error = "这次探索没有可保存的有效操作。"
                 }),
             )
+            if (!isRunning(openedReport)) {
+                TextButton(onClick = { requestRunDelete(openedReport.id) }) {
+                    Text(stringResource(R.string.mp_history_delete), color = MikaTheme.colors.bad)
+                }
+            }
             error?.let { Text(it, style = MikaType.Caption, color = MikaTheme.colors.bad) }
         } else
         when (section) {
@@ -677,7 +760,10 @@ fun TestWorkspaceScreen(
                         )
                         TextButton(onClick = { reportId = run.id; error = null }) { Text(stringResource(R.string.mp_home_view_report)) }
                         if (run.endedAtMs == null && identity?.executionId != null) {
-                            TextButton(onClick = { onCancelRun(identity.executionId) }) { Text(stringResource(R.string.mp_home_stop)) }
+                            if (identity.mode == TestRunMode.Exploration && exploringTasks[identity.executionId] != null) {
+                                TextButton(onClick = { observe(identity.executionId) }) { Text(stringResource(R.string.mp_explore_watch)) }
+                            }
+                            TextButton(onClick = { stop(identity.executionId) }) { Text(stringResource(R.string.mp_home_stop)) }
                         }
                         FlowRow(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             TextButton(enabled = run.endedAtMs != null, onClick = {
@@ -703,6 +789,11 @@ fun TestWorkspaceScreen(
                                     exportPdfReport.launch("test-${run.id}.pdf")
                                 }.onFailure { error = "无法导出 PDF 报告。" }
                             }) { Text("PDF") }
+                            if (!isRunning(run)) {
+                                TextButton(onClick = { requestRunDelete(run.id) }) {
+                                    Text(stringResource(R.string.mp_history_delete), color = MikaTheme.colors.bad)
+                                }
+                            }
                         }
                     }
                 }
@@ -1089,6 +1180,51 @@ fun TestWorkspaceScreen(
                     }) { Text(stringResource(R.string.test_workspace_import_copy)) }
                     TextButton(onClick = { pendingImport = null }) { Text(stringResource(R.string.test_workspace_import_skip)) }
                 }
+            },
+        )
+    }
+
+    pendingRunDelete?.let { id ->
+        val run = runs.firstOrNull { it.id == id }
+        fun dismiss() { if (!deletingRun) pendingRunDelete = null }
+        AlertDialog(
+            onDismissRequest = ::dismiss,
+            title = { Text(stringResource(R.string.mp_history_delete_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(stringResource(R.string.test_workspace_run_id) + " " + id, style = MikaType.Caption)
+                    Text(stringResource(R.string.mp_history_delete_message))
+                    runDeleteError?.let { Text(stringResource(it), color = MikaTheme.colors.bad) }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !deletingRun, onClick = {
+                    if (run != null && isRunning(run)) {
+                        runDeleteError = R.string.mp_history_delete_running
+                    } else {
+                        deletingRun = true
+                        runDeleteError = null
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { runRepository.deleteRun(id) }
+                                historyRevision++
+                                runs = runs.filterNot { it.id == id }
+                                if (reportId == id) reportId = null
+                                pendingRunDelete = null
+                                error = null
+                            } catch (_: java.io.IOException) {
+                                runDeleteError = R.string.mp_history_delete_failed
+                            } finally {
+                                deletingRun = false
+                            }
+                        }
+                    }
+                }) {
+                    Text(stringResource(R.string.test_workspace_delete), color = if (deletingRun) MikaTheme.colors.ink3 else MikaTheme.colors.bad)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = ::dismiss, enabled = !deletingRun) { Text(stringResource(R.string.test_workspace_cancel)) }
             },
         )
     }

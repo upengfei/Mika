@@ -1375,7 +1375,13 @@ class CapsuleController(
         override fun approve(runKey: String, requestKey: Int) = TaskService.approve(context, requestKey, runKey)
         override fun decline(runKey: String, requestKey: Int) = TaskService.decline(context, requestKey, runKey)
         override fun openMika(conversationId: String) {
-            open(conversationId)
+            val selected = when (val current = card) {
+                is CardView.Detail -> current.run.run
+                is CardView.Chat -> current.run?.run
+                else -> null
+            }
+            val exploration = selected?.takeIf { it.conversationId == conversationId }?.goal?.let(TaskService::workspaceExplorationId)
+            open(conversationId, exploration)
             collapse()
         }
         override fun zoom(on: Boolean) = this@CapsuleController.zoom(on)
@@ -1525,8 +1531,8 @@ class CapsuleController(
     }
 
     /** 回到 Mika 的那个对话(和点通知同一个入口)。 */
-    private fun open(conversationId: String?) {
-        runCatching { context.startActivity(TaskService.openAppIntent(context, conversationId)) }
+    private fun open(conversationId: String?, explorationId: String? = null) {
+        runCatching { context.startActivity(TaskService.openAppIntent(context, conversationId, explorationId)) }
             .onFailure { Log.w(TAG, "could not open Mika from capsule", it) }
     }
 

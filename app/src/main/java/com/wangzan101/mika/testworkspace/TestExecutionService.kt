@@ -165,19 +165,28 @@ data class TestAssertionEvidence(val criterion: String, val status: String, val 
 
 data class TestFailureEvidence(val step: String, val detail: String, val screenshot: ByteArray?)
 
-/** Read-only access to Mika's persisted run evidence for the test workspace. */
+/** Persisted run evidence and reports for the test workspace. */
 class TestRunRepository(
     private val store: RunStore,
     private val archiveRoot: File? = null,
     private val executions: (String) -> TestCaseExecutionSnapshot? = { null },
 ) {
-    fun list(): List<RunSummary> {
+    fun list(): List<RunSummary> = synchronized(RunStore.evidenceLock) {
         val archived = archiveRoot?.listFiles { file -> file.isDirectory && RUN_ID.matches(file.name) }
             .orEmpty().mapNotNull(::readSummary)
-        return (store.list() + archived).distinctBy { it.id }.sortedByDescending { it.startedAtMs }
+        (store.list() + archived).distinctBy { it.id }.sortedByDescending { it.startedAtMs }
     }
     fun testRuns() = list().filter { identity(it.goal) != null }
     fun identity(goal: String): TestRunIdentity? = parseTestRunIdentity(goal)
+
+    fun deleteRun(runId: String) = synchronized(RunStore.evidenceLock) {
+        require(RUN_ID.matches(runId)) { "invalid run id" }
+        val summary = store.summary(runId) ?: archiveRoot?.resolve(runId)?.let(::readSummary)
+        if (summary == null) return@synchronized
+        require(identity(summary.goal) != null) { "not a test run" }
+        store.deleteEvidence(runId, archiveRoot)
+    }
+
     fun events(runId: String): List<RunEvent> = if (store.summary(runId) != null) store.events(runId)
         else runCatching { readEvents(archiveDirectory(runId)) }.getOrDefault(emptyList())
 
@@ -228,7 +237,7 @@ class TestRunRepository(
     }.getOrNull().orEmpty().ifBlank { "请查看运行过程中的断言记录。" }
 
     /** Copies a run out of Mika's bounded rolling store so an archived report survives later pruning. */
-    fun archive(runId: String): File = synchronized(archiveLock) {
+    fun archive(runId: String): File = synchronized(RunStore.evidenceLock) {
         val root = requireNotNull(archiveRoot) { "report archive directory is not configured" }
         require(RUN_ID.matches(runId)) { "invalid run id" }
         val target = File(root, runId)
@@ -435,7 +444,6 @@ class TestRunRepository(
     }.getOrNull()
 
     private companion object {
-        val archiveLock = Any()
         val RUN_ID = Regex("\\d{8}-\\d{6}-[a-z0-9]{6}")
         val REPORT_JSON = Json { prettyPrint = true; ignoreUnknownKeys = true; explicitNulls = false }
     }
@@ -449,6 +457,9 @@ data class TestRunIdentity(val caseId: String, val caseVersion: Int?, val execut
 
 internal fun TestRunIdentity.matches(snapshot: TestCaseExecutionSnapshot): Boolean =
     executionId == snapshot.executionId && caseId == snapshot.caseId && caseVersion == snapshot.caseVersion && mode == snapshot.mode
+
+internal fun explorationExecutionId(goal: String): String? =
+    parseTestRunIdentity(goal)?.takeIf { it.mode == TestRunMode.Exploration }?.executionId
 
 private val TEST_GOAL_FIELDS = Regex("^Test (?:task id|case id|case version|execution id|route id|run mode|exploration target):.*$")
 private val INLINE_LOGIN = Regex("""[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/[^\s\p{IsHan}，。；]+""")

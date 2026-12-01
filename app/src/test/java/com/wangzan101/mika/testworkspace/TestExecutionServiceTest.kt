@@ -5,6 +5,8 @@ import com.wangzan101.mika.core.automation.TestAssertionKind
 import com.wangzan101.mika.core.automation.TestModelPolicy
 import com.wangzan101.mika.core.automation.TestStepSpec
 import com.wangzan101.mika.core.automation.TestTaskContract
+import com.wangzan101.mika.core.record.RunEvent
+import com.wangzan101.mika.record.RunStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
@@ -231,6 +233,46 @@ class TestExecutionServiceTest {
             .joinToString("\n") { it.toString(Charsets.UTF_8) }
         assertFalse("sandbox secrets must not leave in report exports", exportedText.contains("sandbox-secret-123"))
         assertTrue("report archive survives RunStore pruning", archived.resolve("events.jsonl").isFile)
+    }
+
+    @Test fun deletesBothRunCopiesAndKeepsOtherRunsAndExportedFiles() {
+        val files = tmp.root.resolve("files")
+        val external = tmp.root.resolve("external")
+        val archive = files.resolve("test-reports")
+        var clock = 1_760_000_000_000L
+        val store = RunStore(files, { external }, 2, { clock }, { it })
+        val reports = TestRunRepository(store, archive)
+
+        fun run(): String {
+            clock += 1_000
+            return store.open("Test case id: check").use { handle ->
+                handle.event(RunEvent.TaskStarted(clock, "检查页面", "model"))
+                handle.media(1, byteArrayOf(1, 2, 3))
+                handle.event(RunEvent.TaskEnded(clock + 1, "failed", "测试失败"))
+                handle.runId
+            }.also(store::mirrorToExternal)
+        }
+
+        val archivedOnly = run()
+        val current = run()
+        val keep = run()
+        val export = reports.exportZip(current, tmp.root.resolve("export.zip"))
+        assertTrue(store.summary(archivedOnly) == null)
+        assertTrue(archive.resolve(archivedOnly).isDirectory)
+        assertTrue(external.resolve("runs/$current").isDirectory)
+
+        reports.deleteRun(current)
+        reports.deleteRun(archivedOnly)
+        store.mirrorToExternal(current)
+
+        assertEquals(listOf(keep), reports.testRuns().map { it.id })
+        assertFalse(files.resolve("runs/$current").exists())
+        assertFalse(archive.resolve(current).exists())
+        assertFalse(archive.resolve(archivedOnly).exists())
+        assertFalse(external.resolve("runs/$current").exists())
+        assertTrue(reports.events(current).isEmpty())
+        assertTrue(reports.screenshot(current, 1) == null)
+        assertTrue(export.isFile)
     }
 
     @Test fun reportUsesAssertionVerdictAndIncludesVerificationFailureScreenshot() {

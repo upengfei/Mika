@@ -67,7 +67,7 @@ class RunStore internal constructor(
         dir.mkdirs()
         val handle = RunHandle(
             id, dir, RunSummary(id = id, goal = Redactor.text(goal), startedAtMs = start), encode, metrics::append,
-            archive = if (isTestRun(goal)) ({ archiveTestRun(id, dir) }) else null,
+            archive = if (isTestRun(goal)) ({ archiveTestRun(id) }) else null,
         )
         prune()
         return handle
@@ -125,9 +125,8 @@ class RunStore internal constructor(
      * 运行记录关上之后补记一个事件(交出回答后判的结局):追加到 events.jsonl,并计入 run.json 的概要。
      * 记录已被清掉或写盘失败只记日志,不影响任务。
      */
-    @Synchronized
-    fun append(runId: String, e: RunEvent) {
-        val dir = dirOf(runId) ?: return
+    fun append(runId: String, e: RunEvent): Unit = synchronized(evidenceLock) {
+        val dir = dirOf(runId) ?: return@synchronized
         runCatching {
             File(dir, EVENTS).appendText(RunEvent.encode(e) + "\n")
             val summaryFile = File(dir, RUN_JSON)
@@ -142,23 +141,34 @@ class RunStore internal constructor(
     fun screen(runId: String, id: Int): File? = dirOf(runId)?.let { File(it, screenPath(id)) }?.takeIf { it.isFile }
 
     /** 复制到外部文件目录的 runs/ 下,便于拉到开发机(调试版和评测用);那边同样只留最近 [keep] 次。 */
-    fun mirrorToExternal(runId: String) {
-        val ext = File(externalDir() ?: return, "runs")
+    fun mirrorToExternal(runId: String): Unit = synchronized(evidenceLock) {
+        val ext = File(externalDir() ?: return@synchronized, "runs")
         if (copyTo(runId, File(ext, runId))) runCatching { dirsIn(ext).dropLast(keep).forEach { it.deleteRecursively() } }
     }
 
     /** 把一次运行的整个目录复制到 [dest](评测把每题的记录放到自己的结果目录下)。 */
-    fun copyTo(runId: String, dest: File): Boolean {
-        val src = dirOf(runId) ?: return false
-        return runCatching { src.copyRecursively(dest, overwrite = true) }
+    fun copyTo(runId: String, dest: File): Boolean = synchronized(evidenceLock) {
+        val src = dirOf(runId) ?: return@synchronized false
+        runCatching { src.copyRecursively(dest, overwrite = true) }
             .onFailure { runCatching { Log.w(TAG, "could not copy run $runId", it) } }
             .getOrDefault(false)
     }
 
-    private fun archiveTestRun(runId: String, source: File) {
-        val archive = File(appFiles, "test-reports/$runId")
-        source.copyRecursively(archive, overwrite = true)
-        check(File(archive, RUN_JSON).isFile) { "could not archive test run $runId" }
+    internal fun deleteEvidence(runId: String, archiveRoot: File?) = synchronized(evidenceLock) {
+        require(ID_RE.matches(runId)) { "invalid run id" }
+        val copies = listOfNotNull(
+            externalDir()?.let { File(it, "runs/$runId") },
+            archiveRoot?.resolve(runId),
+            File(root, runId),
+        )
+        for (copy in copies) {
+            if (!copy.deleteRecursively()) throw IOException("Could not delete run evidence at ${copy.name}")
+        }
+    }
+
+    private fun archiveTestRun(runId: String) = synchronized(evidenceLock) {
+        if (dirOf(runId) == null) return@synchronized
+        check(copyTo(runId, File(appFiles, "test-reports/$runId"))) { "could not archive test run $runId" }
     }
 
     /** 只接受本目录下真实存在的运行,防止拼出别的路径。 */
@@ -170,11 +180,13 @@ class RunStore internal constructor(
     private fun dirsIn(parent: File): List<File> =
         parent.listFiles { f -> f.isDirectory && ID_RE.matches(f.name) }.orEmpty().sortedBy { it.name }
 
-    private fun prune() {
+    private fun prune() = synchronized(evidenceLock) {
         runDirs().dropLast(keep).forEach { it.deleteRecursively() }
     }
 
     companion object {
+        // RunStore instances share the same files, including late archive writes after a task ends.
+        internal val evidenceLock = Any()
         internal const val RUN_JSON = "run.json"
         internal const val EVENTS = "events.jsonl"
         private val USAGE_FIELDS = mapOf(
@@ -288,10 +300,13 @@ class RunHandle internal constructor(
 
     private fun writeFrame(id: Int, png: ByteArray) {
         val jpg = safely("screen") { encode(png) } ?: return
-        safely("screen") {
-            val f = File(dir, RunStore.screenPath(id))
-            f.parentFile?.mkdirs()
-            f.writeBytes(jpg)
+        synchronized(RunStore.evidenceLock) {
+            if (!dir.isDirectory) return
+            safely("screen") {
+                val f = File(dir, RunStore.screenPath(id))
+                f.parentFile?.mkdirs()
+                f.writeBytes(jpg)
+            }
         }
     }
 
