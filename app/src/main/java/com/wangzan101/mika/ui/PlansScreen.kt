@@ -14,6 +14,8 @@ import com.wangzan101.mika.ui.components.MikaDialog
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -23,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wangzan101.mika.core.trigger.CONDITION_COOLDOWN
 import com.wangzan101.mika.core.trigger.CONDITION_NOT_MET
 import com.wangzan101.mika.core.trigger.CONDITION_PLAN_EDITED
@@ -36,6 +39,10 @@ import com.wangzan101.mika.core.trigger.canToggle
 import com.wangzan101.mika.core.trigger.toCopyPlanDraft
 import com.wangzan101.mika.task.ExactAlarmGuide
 import com.wangzan101.mika.task.TriggerRuntime
+import com.wangzan101.mika.core.record.RunSummary
+import com.wangzan101.mika.record.RunStore
+import com.wangzan101.mika.testworkspace.ScheduledCaseRuntime
+import com.wangzan101.mika.testworkspace.TestRunRepository
 import com.wangzan101.mika.ui.components.ActionSheet
 import com.wangzan101.mika.ui.components.BarIconButton
 import com.wangzan101.mika.ui.components.ButtonKind
@@ -59,13 +66,16 @@ import java.time.Instant
 import com.wangzan101.mika.i18n.uiLocale
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
  * 已保存的定时任务:分「进行中」「已停用」两段,每条三行(做什么、什么时候与下次、上次结果),右边开关。
  * 点一行升起操作面板，可查看执行记录。右上角可手动新建；保存后让调度器重新布置系统闹钟。
  */
 @Composable
-fun PlansScreen(context: Context, onBack: () -> Unit, onOpenConversation: (String) -> Unit) {
+fun PlansScreen(context: Context, onBack: () -> Unit, onOpenConversation: (String) -> Unit, onOpenTestReport: (String) -> Unit = {}) {
     BackHandler(onBack = onBack)
     var snapshot by remember { mutableStateOf(TriggerRuntime.snapshot(context)) }
     var creating by remember { mutableStateOf<String?>(null) }
@@ -73,16 +83,19 @@ fun PlansScreen(context: Context, onBack: () -> Unit, onOpenConversation: (Strin
     var copying by remember { mutableStateOf<TriggerDefinition?>(null) }
     var deleting by remember { mutableStateOf<TriggerDefinition?>(null) }
     var acting by remember { mutableStateOf<TriggerDefinition?>(null) }
-    var viewingHistory by remember { mutableStateOf<String?>(null) }
+    var viewingHistory by rememberSaveable { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var segment by rememberSaveable { mutableIntStateOf(0) }
     // 从系统设置回来时重读:刚开了权限,提示就该消失
     var exact by remember { mutableStateOf(TriggerRuntime.canScheduleExactly(context)) }
+    fun refresh() { snapshot = TriggerRuntime.snapshot(context) }
+    val historyVersion by TriggerRuntime.historyChanges.collectAsStateWithLifecycle()
+    LaunchedEffect(historyVersion) { snapshot = withContext(Dispatchers.IO) { TriggerRuntime.snapshot(context) } }
     LifecycleResumeEffect(Unit) {
         exact = TriggerRuntime.canScheduleExactly(context)
+        refresh()
         onPauseOrDispose {}
     }
-    fun refresh() { snapshot = TriggerRuntime.snapshot(context) }
     fun act(block: () -> Unit = {}): Boolean =
         runCatching { block(); refresh(); error = null }
             .onFailure { error = it.message ?: tr(R.string.op_failed) }
@@ -147,7 +160,7 @@ fun PlansScreen(context: Context, onBack: () -> Unit, onOpenConversation: (Strin
     }
 
     viewingHistory?.let { id ->
-        PlanRunHistoryDialog(snapshot, id, onDismiss = { viewingHistory = null })
+        PlanRunHistoryDialog(context, snapshot, id, onDismiss = { viewingHistory = null }, onOpenTestReport = onOpenTestReport)
     }
 
     creating?.let { threadId ->
@@ -197,8 +210,19 @@ fun PlansScreen(context: Context, onBack: () -> Unit, onOpenConversation: (Strin
 }
 
 @Composable
-private fun PlanRunHistoryDialog(snapshot: TriggerSnapshot, planId: String, onDismiss: () -> Unit) {
+private fun PlanRunHistoryDialog(context: Context, snapshot: TriggerSnapshot, planId: String, onDismiss: () -> Unit,
+    onOpenTestReport: (String) -> Unit) {
     val windows = remember(snapshot, planId) { snapshot.recentWindows(planId, 10) }
+    val reports by produceState<Map<String, RunSummary>>(emptyMap(), windows, planId) {
+        value = withContext(Dispatchers.IO) {
+            val repository = TestRunRepository(RunStore(context), File(context.filesDir, "test-reports"))
+            windows.mapNotNull { window ->
+                val run = ScheduledCaseRuntime.reportId(window.reason)?.let(repository::finishedRun)
+                run?.takeIf { repository.identity(it.goal)?.executionId == ScheduledCaseRuntime.executionId(window.key) }
+                    ?.let { window.key to it }
+            }.toMap()
+        }
+    }
     MikaDialog(
         onDismissRequest = onDismiss,
         title = { Text(tr(R.string.plans_run_history)) },
@@ -208,11 +232,13 @@ private fun PlanRunHistoryDialog(snapshot: TriggerSnapshot, planId: String, onDi
             } else {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     windows.forEachIndexed { index, window ->
+                        val report = reports[window.key]
                         ListRow(
                             icon = null,
                             title = formatPlanTime(window.claimedAtMs),
-                            subtitle = windowLabel(window),
+                            subtitle = report?.let { tr(R.string.mp_plan_report_link, workspaceRunStatus(it)) } ?: windowLabel(window),
                             first = index == 0,
+                            onClick = report?.let { { onOpenTestReport(it.id) } },
                         )
                     }
                 }

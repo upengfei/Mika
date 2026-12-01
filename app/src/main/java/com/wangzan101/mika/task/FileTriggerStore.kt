@@ -3,6 +3,7 @@ package com.wangzan101.mika.task
 import com.wangzan101.mika.core.trigger.ConditionNotify
 import com.wangzan101.mika.core.trigger.MemoryTriggerStore
 import com.wangzan101.mika.core.trigger.TriggerDefinition
+import com.wangzan101.mika.core.trigger.ScheduledTestCase
 import com.wangzan101.mika.core.trigger.TriggerSnapshot
 import com.wangzan101.mika.core.trigger.TriggerSource
 import com.wangzan101.mika.core.trigger.TriggerStore
@@ -30,6 +31,9 @@ private data class ConditionPlanState(
     val lastFiredAtMs: Long? = null,
     val calendarTimes: List<String> = emptyList(),
     val source: TriggerSource = TriggerSource.Model,
+    val testCase: ScheduledTestCase? = null,
+    val testCaseEnabled: Boolean = false,
+    val testCaseCondition: String? = null,
 )
 
 @Serializable
@@ -55,10 +59,16 @@ private fun ByteArray.sha256(): String =
 
 private fun TriggerDefinition.conditionState() = ConditionPlanState(
     notifyWhen, cooldownMs, lastValue, baselineValue, baselineAtMs, lastFiredAtMs, calendarTimes, source,
+    testCase, testCase != null && enabled, conditionGoal.takeIf { testCase != null },
 )
 
 private fun TriggerSnapshot.conditionStates(): Map<String, ConditionPlanState> =
-    triggers.associate { it.id to it.conditionState() }
+    triggers.filter { it.testCase == null }.associate { it.id to it.conditionState() }
+
+private fun TriggerDefinition.legacyFingerprint(): String = Json.encodeToString(legacy()).toByteArray(Charsets.UTF_8).sha256()
+
+private fun TriggerSnapshot.scheduledCaseStates(): Map<String, ConditionPlanState> =
+    triggers.filter { it.testCase != null }.associate { it.legacyFingerprint() to it.conditionState() }
 
 /** 主文件保持旧版 schema；新增字段只能进 sidecar。 */
 private fun TriggerDefinition.legacy() = copy(
@@ -70,6 +80,10 @@ private fun TriggerDefinition.legacy() = copy(
     lastFiredAtMs = null,
     calendarTimes = emptyList(),
     source = TriggerSource.Model,
+    testCase = null,
+    enabled = enabled && testCase == null,
+    reminderText = if (testCase == null) reminderText else "请使用支持定时测试用例的 Shike 版本。",
+    conditionGoal = conditionGoal.takeIf { testCase == null },
 )
 
 private fun TriggerDefinition.withConditionState(state: ConditionPlanState?): TriggerDefinition {
@@ -77,8 +91,12 @@ private fun TriggerDefinition.withConditionState(state: ConditionPlanState?): Tr
     // 旧版改过首个钟点、或扩展列表损坏时，沿用主文件，不让 sidecar 破坏整份计划。
     val times = state.calendarTimes.takeIf { it.firstOrNull() == calendarTime &&
         runCatching { normalizedCalendarTimes(it) == it }.getOrDefault(false) }.orEmpty()
-    val plan = copy(source = state.source, calendarTimes = times)
-    if (conditionGoal == null) return plan
+    val plan = copy(source = state.source, calendarTimes = times,
+        testCase = state.testCase,
+        enabled = if (state.testCase == null) enabled else state.testCaseEnabled,
+        reminderText = reminderText.takeIf { state.testCase == null },
+        conditionGoal = if (state.testCase == null) conditionGoal else state.testCaseCondition)
+    if (plan.conditionGoal == null) return plan
     return plan.copy(
         notifyWhen = state.notifyWhen,
         cooldownMs = state.cooldownMs?.takeIf { it > 0 },
@@ -99,6 +117,9 @@ class FileTriggerStore(
 ) : TriggerStore {
     private data class Committed(val primaryHash: String?, val snapshot: TriggerSnapshot)
 
+    // Older versions overwrite .conditions. They leave this sidecar alone. Match individual
+    // disabled placeholders so unrelated writes to the old ledger do not erase case bindings.
+    private val scheduledCaseFile = File(file.parentFile, file.name + ".test-cases")
     private var committed = load()
     private var memory = MemoryTriggerStore(committed.snapshot)
 
@@ -130,17 +151,19 @@ class FileTriggerStore(
         }
         val hash = bytes.sha256()
         val states = readConditionSnapshot().forPrimary(hash)
+        val caseSnapshot = readConditionSnapshot(scheduledCaseFile)
+        val caseStates = if (caseSnapshot.previous?.primaryHash == hash) caseSnapshot.previous.states else caseSnapshot.states
         return Committed(hash, snapshot.copy(
-            triggers = snapshot.triggers.map { it.withConditionState(states[it.id]) },
+            triggers = snapshot.triggers.map { it.withConditionState(caseStates[it.legacyFingerprint()] ?: states[it.id]) },
         ))
     }
 
-    private fun readConditionSnapshot(): ConditionPlanSnapshot {
-        if (!conditionFile.isFile) return ConditionPlanSnapshot()
+    private fun readConditionSnapshot(sidecar: File = conditionFile): ConditionPlanSnapshot {
+        if (!sidecar.isFile) return ConditionPlanSnapshot()
         return runCatching {
-            CONDITION_JSON.decodeFromString<ConditionPlanSnapshot>(conditionFile.readText())
+            CONDITION_JSON.decodeFromString<ConditionPlanSnapshot>(sidecar.readText())
         }.getOrElse {
-            conditionFile.copyTo(File(conditionFile.parentFile, conditionFile.name + ".corrupt"), overwrite = true)
+            sidecar.copyTo(File(sidecar.parentFile, sidecar.name + ".corrupt"), overwrite = true)
             ConditionPlanSnapshot()
         }
     }
@@ -154,9 +177,16 @@ class FileTriggerStore(
             val previous = committed.primaryHash?.takeIf { it != hash }
                 ?.let { ConditionPlanVersion(it, committed.snapshot.conditionStates()) }
             val state = ConditionPlanSnapshot(snapshot.conditionStates(), hash, previous)
-            // Publish both versions before switching the primary. For identical primary contents,
-            // the sidecar replacement itself commits edits to the extension fields.
+            // Write the ordinary extension first. A case-only edit commits with its own
+            // sidecar when the legacy primary is identical.
             writeAtomic(conditionFile, CONDITION_JSON.encodeToString(state).toByteArray(Charsets.UTF_8))
+            val oldCases = committed.snapshot.scheduledCaseStates()
+            val cases = snapshot.scheduledCaseStates()
+            if (oldCases != cases || (cases.isNotEmpty() && committed.primaryHash != hash)) {
+                val oldVersion = committed.primaryHash?.takeIf { it != hash }?.let { ConditionPlanVersion(it, oldCases) }
+                val caseState = ConditionPlanSnapshot(cases, hash, oldVersion)
+                writeAtomic(scheduledCaseFile, CONDITION_JSON.encodeToString(caseState).toByteArray(Charsets.UTF_8))
+            }
             if (committed.primaryHash != hash) writeAtomic(file, bytes)
             committed = Committed(hash, snapshot)
         } catch (e: Exception) {

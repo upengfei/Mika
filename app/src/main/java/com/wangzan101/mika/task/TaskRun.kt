@@ -193,6 +193,7 @@ class TaskRun(
     /** 条件检查运行时用户写的条件原文;对话和通知显示它,不显示生成的检查目标 [goal]。 */
     internal var triggerCondition: String? = null
     internal var triggerThreadId: String? = null
+    internal var scheduledCase: com.wangzan101.mika.testworkspace.ScheduledCaseAttempt? = null
     internal var mcpExternalId: String? = null
     internal var channelPeer: ChannelPeer? = null
     internal var channelMessageId: String? = null

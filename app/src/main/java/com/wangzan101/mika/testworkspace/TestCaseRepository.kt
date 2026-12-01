@@ -1,13 +1,16 @@
 package com.wangzan101.mika.testworkspace
 
 import android.content.Context
+import com.wangzan101.mika.R
 import com.wangzan101.mika.core.automation.TestTaskContract
 import com.wangzan101.mika.core.automation.TestTaskContracts
 import com.wangzan101.mika.core.automation.TestTaskFormat
+import com.wangzan101.mika.core.trigger.ScheduledTestCase
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 
 @Serializable
@@ -25,6 +28,10 @@ data class TestCaseSuite(val id: String, val projectId: String, val name: String
 
 @Serializable
 data class TestCaseRevision(val version: Int, val contract: TestTaskContract, val savedAtMs: Long)
+
+internal fun TestCaseRevision.scheduledBinding(caseId: String) = ScheduledTestCase(caseId, version,
+    MessageDigest.getInstance("SHA-256").digest(Json.encodeToString(this).toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) })
 
 @Serializable
 data class ManagedTestCase(
@@ -50,6 +57,7 @@ data class TestCaseExecutionSnapshot(
     val projectName: String = "Default project",
     val environment: TestRunEnvironment? = null,
     val mode: TestRunMode? = null,
+    val scheduledCase: ScheduledTestCase? = null,
 )
 
 @Serializable
@@ -106,6 +114,29 @@ class TestCaseRepository(
     @Synchronized fun executions(caseId: String? = null): List<TestCaseExecutionSnapshot> =
         database.executions.filter { caseId == null || it.caseId == caseId }.sortedByDescending { it.startedAtMs }
     @Synchronized fun execution(executionId: String): TestCaseExecutionSnapshot? = database.executions.firstOrNull { it.executionId == executionId }
+
+    @Synchronized
+    internal fun prepareScheduledExecution(
+        binding: ScheduledTestCase,
+        executionId: String,
+        environment: (String) -> TestRunEnvironment,
+    ): TestCaseExecutionSnapshot {
+        val revision = requireScheduledRevision(binding)
+        val target = revision.contract.targetApp ?: throw ScheduledCaseBlocked(R.string.mp_plan_no_target)
+        val env = environment(target)
+        if (env.appVersion == null) throw ScheduledCaseBlocked(R.string.mp_plan_target_unavailable)
+        check(execution(executionId) == null) // The trigger ledger permits only one dispatch per window.
+        return recordExecution(binding.caseId, revision.version, executionId, environment = env,
+            mode = TestRunMode.Regression, scheduledCase = binding)
+    }
+
+    @Synchronized
+    internal fun requireScheduledRevision(binding: ScheduledTestCase): TestCaseRevision {
+        val record = case(binding.caseId) ?: throw ScheduledCaseBlocked(R.string.mp_plan_case_deleted)
+        if (record.archived || project(record.projectId)?.archived != false) throw ScheduledCaseBlocked(R.string.mp_plan_archived)
+        return record.revisions.firstOrNull { it.version == binding.version && it.scheduledBinding(record.id) == binding }
+            ?: throw ScheduledCaseBlocked(R.string.mp_plan_revision_unavailable)
+    }
 
     @Synchronized
     fun search(
@@ -309,13 +340,14 @@ class TestCaseRepository(
     }
 
     @Synchronized
-    fun recordExecution(caseId: String, version: Int, executionId: String, startedAtMs: Long = clock(), environment: TestRunEnvironment? = null, mode: TestRunMode? = null): TestCaseExecutionSnapshot {
+    fun recordExecution(caseId: String, version: Int, executionId: String, startedAtMs: Long = clock(), environment: TestRunEnvironment? = null, mode: TestRunMode? = null,
+        scheduledCase: ScheduledTestCase? = null): TestCaseExecutionSnapshot {
         require(database.executions.none { it.executionId == executionId }) { "execution id already exists" }
         val managedCase = requireNotNull(case(caseId)) { "case does not exist" }
         val revision = managedCase.revisions.firstOrNull { it.version == version }
             ?: error("case revision does not exist")
         val project = requireNotNull(project(managedCase.projectId)) { "case project does not exist" }
-        val snapshot = TestCaseExecutionSnapshot(executionId, caseId, revision.version, revision.contract, startedAtMs, project.id, project.name, environment, mode)
+        val snapshot = TestCaseExecutionSnapshot(executionId, caseId, revision.version, revision.contract, startedAtMs, project.id, project.name, environment, mode, scheduledCase)
         database = database.copy(executions = database.executions + snapshot)
         persist()
         return snapshot

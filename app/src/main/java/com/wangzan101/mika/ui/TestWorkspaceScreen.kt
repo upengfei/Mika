@@ -107,13 +107,16 @@ fun TestWorkspaceScreen(
     onModels: () -> Unit,
     onPhoneSetup: () -> Unit,
     onRunTimeline: (String) -> Unit,
+    onPlans: () -> Unit = {},
+    initialReportId: String? = null,
 ) {
     var section by rememberSaveable { mutableStateOf<TestWorkspaceSection?>(null) }
-    var reportId by rememberSaveable { mutableStateOf<String?>(null) }
+    var reportId by rememberSaveable(initialReportId) { mutableStateOf(initialReportId) }
     var observedExecution by rememberSaveable { mutableStateOf<String?>(null) }
     fun back() {
         when {
             observedExecution != null -> observedExecution = null
+            initialReportId != null -> onBack()
             reportId != null -> reportId = null
             section != null -> section = null
             else -> onBack()
@@ -147,7 +150,14 @@ fun TestWorkspaceScreen(
     var selectedSuiteId by rememberSaveable { mutableStateOf<String?>(null) }
     var cases by remember { mutableStateOf(repository.search(projectId = selectedProjectId)) }
     val replayStates = rememberTestCaseReplayStates(if (section == TestWorkspaceSection.Cases) cases else emptyList())
-    var runs by remember { mutableStateOf(runRepository.testRuns()) }
+    var runs by remember(initialReportId) { mutableStateOf(if (initialReportId == null) runRepository.testRuns() else emptyList()) }
+    var loadingScheduledReport by remember(initialReportId) { mutableStateOf(initialReportId != null) }
+    LaunchedEffect(initialReportId) {
+        if (initialReportId != null) {
+            runs = withContext(Dispatchers.IO) { listOfNotNull(runRepository.finishedRun(initialReportId)) }
+            loadingScheduledReport = false
+        }
+    }
     var pendingRunDelete by rememberSaveable { mutableStateOf<String?>(null) }
     var deletingRun by remember { mutableStateOf(false) }
     var runDeleteError by remember { mutableStateOf<Int?>(null) }
@@ -402,7 +412,7 @@ fun TestWorkspaceScreen(
     }
     key(section, reportId) {
     SubPage(
-        if (openedReport == null) pageTitle else stringResource(R.string.mp_home_report),
+        if (openedReport == null && initialReportId == null) pageTitle else stringResource(R.string.mp_home_report),
         onBack = if (section == null && reportId == null) null else ::back,
         modifier = Modifier.imePadding(),
         right = if (section == null && reportId == null) ({
@@ -422,12 +432,12 @@ fun TestWorkspaceScreen(
                 remember(openedReport) { runRepository.assertions(openedReport.id) },
                 evidence,
                 onTimeline = { onRunTimeline(openedReport.id) },
-                onRetest = if (original != null && revision != null && !original.archived && !runActive &&
+                onRetest = if (initialReportId == null && original != null && revision != null && !original.archived && !runActive &&
                     repository.project(original.projectId)?.archived == false) ({
                     pendingRevision = original to revision
                     error = null
                 }) else null,
-                onExplore = if (runActive || identity?.mode != TestRunMode.Regression) null else ({
+                onExplore = if (initialReportId != null || runActive || identity?.mode != TestRunMode.Regression) null else ({
                     openExploration(snapshot?.contract?.command.orEmpty(), snapshot?.contract?.targetApp)
                 }),
                 onDraft = if (identity?.mode != TestRunMode.Exploration || openedReport.endedAtMs == null || snapshot == null) null else ({
@@ -444,6 +454,8 @@ fun TestWorkspaceScreen(
                 }
             }
             error?.let { Text(it, style = MikaType.Caption, color = MikaTheme.colors.bad) }
+        } else if (initialReportId != null) {
+            if (!loadingScheduledReport) EmptyNote(stringResource(R.string.mp_plan_report_unavailable))
         } else
         when (section) {
         null -> {
@@ -463,6 +475,7 @@ fun TestWorkspaceScreen(
             GroupLabel(stringResource(R.string.mp_home_execute))
             MikaButton(stringResource(R.string.mp_home_explore), { openExploration() }, Modifier.fillMaxWidth(), size = ButtonSize.Medium,
                 enabled = selectedProject != null && !runActive)
+            TextButton(onClick = onPlans) { Text(stringResource(R.string.drawer_plans)) }
             TextButton(onClick = onPhoneSetup) {
                 Text(stringResource(if (phoneReady) R.string.mp_home_phone_settings else R.string.mp_home_phone_setup))
             }
@@ -1209,7 +1222,7 @@ fun TestWorkspaceScreen(
                                 withContext(Dispatchers.IO) { runRepository.deleteRun(id) }
                                 historyRevision++
                                 runs = runs.filterNot { it.id == id }
-                                if (reportId == id) reportId = null
+                                if (reportId == id) back()
                                 pendingRunDelete = null
                                 error = null
                             } catch (_: java.io.IOException) {

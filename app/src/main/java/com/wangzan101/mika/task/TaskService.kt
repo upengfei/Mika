@@ -52,6 +52,12 @@ import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.takeover.Takeover
 import com.wangzan101.mika.takeover.TakeoverActivity
 import com.wangzan101.mika.testworkspace.explorationExecutionId
+import com.wangzan101.mika.testworkspace.ScheduledCaseAttempt
+import com.wangzan101.mika.testworkspace.ScheduledCaseBlocked
+import com.wangzan101.mika.testworkspace.ScheduledCaseRuntime
+import com.wangzan101.mika.testworkspace.TestCaseRepository
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import com.wangzan101.mika.ui.MainActivity
 import com.wangzan101.mika.ui.ScreenCopy
 import com.wangzan101.mika.ui.StatusCopy
@@ -274,7 +280,8 @@ class TaskService : Service() {
                 triggerKey = intent.getStringExtra(EXTRA_TRIGGER_KEY),
                 triggerActionGoal = intent.getStringExtra(EXTRA_TRIGGER_ACTION),
                 triggerThreadId = intent.getStringExtra(EXTRA_TRIGGER_THREAD),
-                triggerCondition = intent.getStringExtra(EXTRA_TRIGGER_CONDITION))
+                triggerCondition = intent.getStringExtra(EXTRA_TRIGGER_CONDITION),
+                scheduledCase = intent.getStringExtra(EXTRA_SCHEDULED_CASE)?.let { Json.decodeFromString<ScheduledCaseAttempt>(it) })
             ACTION_START_MCP -> intent.getStringExtra(EXTRA_MCP_ID)?.let { id ->
                 if ((application as com.wangzan101.mika.MikaApp).remoteTasks.claimStart(id)) {
                     begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
@@ -323,11 +330,12 @@ class TaskService : Service() {
     private fun begin(newGoal: String, requestedConversation: String?,
         provenance: RunProvenance = RunProvenance(), triggerKey: String? = null,
         triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null, messageId: String? = null,
-        channelPeer: ChannelPeer? = null, channelMessageId: String? = null, triggerCondition: String? = null) {
+        channelPeer: ChannelPeer? = null, channelMessageId: String? = null, triggerCondition: String? = null,
+        scheduledCase: ScheduledCaseAttempt? = null) {
         if (teachingBlocks()) {
             if (provenance.origin == RunOrigin.Ui) {
                 android.widget.Toast.makeText(this, tr(R.string.teach_blocked_task), android.widget.Toast.LENGTH_LONG).show()
-            }
+            } else rejectScheduledCaseWhileTeaching(triggerKey, scheduledCase)
             return
         }
         parallel = FeatureFlags.get(this).speedFlags().parallelTasks
@@ -354,7 +362,8 @@ class TaskService : Service() {
             return
         }
         startNew(newGoal, requestedConversation, provenance, triggerKey, triggerActionGoal, triggerThreadId, mcpExternalId,
-            triggerCondition = triggerCondition, channelPeer = channelPeer, channelMessageId = channelMessageId)
+            triggerCondition = triggerCondition, channelPeer = channelPeer, channelMessageId = channelMessageId,
+            scheduledCase = scheduledCase)
     }
 
     /**
@@ -365,12 +374,12 @@ class TaskService : Service() {
         provenance: RunProvenance = RunProvenance(), triggerKey: String? = null,
         triggerActionGoal: String? = null, triggerThreadId: String? = null, mcpExternalId: String? = null,
         followUp: QueuedFollowUp? = null, triggerCondition: String? = null,
-        channelPeer: ChannelPeer? = null, channelMessageId: String? = null) {
+        channelPeer: ChannelPeer? = null, channelMessageId: String? = null, scheduledCase: ScheduledCaseAttempt? = null) {
         if (teachingBlocks()) {
             if (followUp != null) center.followUps.add(followUp)
             else if (provenance.origin == RunOrigin.Ui) {
                 android.widget.Toast.makeText(this, tr(R.string.teach_blocked_task), android.widget.Toast.LENGTH_LONG).show()
-            }
+            } else rejectScheduledCaseWhileTeaching(triggerKey, scheduledCase)
             return
         }
         parallel = FeatureFlags.get(this).speedFlags().parallelTasks
@@ -392,6 +401,7 @@ class TaskService : Service() {
                 r.run.triggerActionGoal = triggerActionGoal
                 r.run.triggerCondition = triggerCondition
                 r.run.triggerThreadId = triggerThreadId
+                r.run.scheduledCase = scheduledCase
                 if (triggerKey != null) center.store.get(com.wangzan101.mika.core.run.RunId(r.run.key))?.let {
                     center.store.save(it.copy(triggerWindowKey = triggerKey, userText = triggerCondition))
                 }
@@ -420,6 +430,7 @@ class TaskService : Service() {
                 run.triggerActionGoal = triggerActionGoal
                 run.triggerCondition = triggerCondition
                 run.triggerThreadId = triggerThreadId
+                run.scheduledCase = scheduledCase
                 if (triggerKey != null) center.store.get(com.wangzan101.mika.core.run.RunId(run.key))?.let {
                     center.store.save(it.copy(triggerWindowKey = triggerKey, userText = triggerCondition))
                 }
@@ -469,9 +480,21 @@ class TaskService : Service() {
             center.markRunning(run)
             // 定时任务没人在场,卡住了没人停:跑过设置里的最长运行时间就停下(默认不限制)
             val limitMinutes = if (run.triggerWindowKey != null) FeatureFlags.get(this@TaskService).triggerRunMinutes() else null
+            var wasBlocked = false
             val result = try {
+                run.scheduledCase?.let { attempt ->
+                    if (teachingBlocks()) throw ScheduledCaseBlocked(R.string.teach_blocked_task)
+                    withContext(Dispatchers.IO) {
+                        if (!run.conditionCheck) ScheduledCaseRuntime.recheck(this@TaskService, run.goal, requireNotNull(run.triggerWindowKey))
+                        else TestCaseRepository.shared(this@TaskService)
+                            .requireScheduledRevision(attempt.binding)
+                    }
+                }
                 val prior = runCatching { store.turns(run.conversationId) }.getOrDefault(emptyList()).map(::withKeptState)
                 if (limitMinutes == null) run.execute(prior) else withTimeout(limitMinutes * 60_000L) { run.execute(prior) }
+            } catch (e: ScheduledCaseBlocked) {
+                wasBlocked = true
+                TaskState.Failed(e.localized(), FailKind.Environment)
             } catch (e: TimeoutCancellationException) {
                 if (limitMinutes != null) TaskState.Failed(tr(R.string.task_trigger_time_limit, limitMinutes), FailKind.TimeLimit)
                 else TaskState.Cancelled
@@ -505,12 +528,21 @@ class TaskService : Service() {
             run.mcpExternalId?.let { (application as com.wangzan101.mika.MikaApp).remoteTasks.ended(it, end, run.steers.value, run.runId.value, run.sharedFiles.value) }
             run.end(end)
             if (!run.conditionCheck) recordTurn(store, run, end, run.runId.value, run.sharedFiles.value, run.joinedSteers(), run.usedGroups, run.joinedInterrupted(), run.joinedFinished())
+            if (run.scheduledCase != null && !run.conditionCheck) {
+                if (end is TaskState.Succeeded) runCatching { run.settleOutcome(end, store) }
+                    .onFailure { Log.w(TAG, "scheduled test outcome judging failed", it) }
+                withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) { finishScheduledCase(run, end, wasBlocked) }
+            }
             stopRunId?.let { summarizeStop(run, it, draft, store) }
             if (end is TaskState.Failed && !run.conditionCheck) run.runId.value?.let { summarizeFailure(run, it, end.reason, store) }
             if (run.conditionCheck) {
                 val outcome = if (end is TaskState.Succeeded) ConditionOutcome.parse(end.answer)
                     else ConditionOutcome.Error((end as? TaskState.Failed)?.reason ?: tr(R.string.task_condition_interrupted))
-                TriggerRuntime.checked(this@TaskService, run.triggerWindowKey.orEmpty(), run.triggerActionGoal.orEmpty(),
+                if (outcome is ConditionOutcome.Error && run.scheduledCase != null) {
+                    withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
+                        finishScheduledCase(run, TaskState.Failed(outcome.reason, FailKind.Environment), wasBlocked)
+                    }
+                } else TriggerRuntime.checked(this@TaskService, run.triggerWindowKey.orEmpty(), run.triggerActionGoal.orEmpty(),
                     run.triggerThreadId.orEmpty(), outcome)
                 if (outcome is ConditionOutcome.Error) {
                     val failure = TaskState.Failed(tr(R.string.task_check_unfinished, outcome.reason), FailKind.Environment)
@@ -536,7 +568,7 @@ class TaskService : Service() {
                 RunLearning.launchAfter(MemoryRuntime.of(this@TaskService).scope, {
                     delivered = notifyResult(run, end, deliveryId) == DeliveryState.Delivered
                     // 定时任务的结果当场按结局记(和以前一样),判下来没办成再改记;不靠服务一直在
-                    if (delivered) run.triggerWindowKey?.let { key ->
+                    if (delivered && run.scheduledCase == null) run.triggerWindowKey?.let { key ->
                         runCatching {
                             if (end is TaskState.Succeeded) TriggerRuntime.delivered(app, key)
                             else TriggerRuntime.actionFailed(app, key, describe(end).second)
@@ -544,10 +576,11 @@ class TaskService : Service() {
                     }
                 }) {
                     // 交出之后:回答按用户的要求判结局(记进运行记录和这一轮对话),只从办成的学
-                    val judged = runCatching { run.settleOutcome(end, store) }.onFailure { Log.w(TAG, "outcome judging failed", it) }.getOrNull()
+                    val judged = if (run.scheduledCase == null) runCatching { run.settleOutcome(end, store) }
+                        .onFailure { Log.w(TAG, "outcome judging failed", it) }.getOrNull() else null
                     // 回答如实说没办成、只办了一部分的,和放弃一样记成没办成;没判成的照交出算
                     val notDone = judged?.outcome == RunOutcome.Partial || judged?.outcome == RunOutcome.NotPossible
-                    if (delivered && notDone && end is TaskState.Succeeded) run.triggerWindowKey?.let { key ->
+                    if (delivered && run.scheduledCase == null && notDone && end is TaskState.Succeeded) run.triggerWindowKey?.let { key ->
                         runCatching { TriggerRuntime.actionFailed(app, key, judged?.reason?.ifBlank { null } ?: describe(end).second) }
                             .onFailure { Log.w(TAG, "could not downgrade trigger result", it) }
                     }
@@ -560,6 +593,26 @@ class TaskService : Service() {
         }
         // 收尾前被取消(服务退出)、放出来还没跑就被停掉时,替它拿着的屏幕锁没交出去也没放开:这里放开
         run.job?.invokeOnCompletion { run.wakeHandoff?.release(); run.wakeHandoff = null }
+    }
+
+    private fun rejectScheduledCaseWhileTeaching(key: String?, attempt: ScheduledCaseAttempt?) {
+        if (key == null || attempt == null) return
+        val reason = ScheduledCaseBlocked(R.string.teach_blocked_task).localized()
+        finishScheduledCase(key, attempt, null, TaskState.Failed(reason, FailKind.Environment), blocked = true)
+    }
+
+    private fun finishScheduledCase(run: TaskRun, end: TaskState, blocked: Boolean = false) {
+        val attempt = run.scheduledCase ?: return
+        val key = run.triggerWindowKey ?: return
+        finishScheduledCase(key, attempt, run.runId.value.takeUnless { run.conditionCheck }, end, blocked)
+    }
+
+    private fun finishScheduledCase(key: String, attempt: ScheduledCaseAttempt, runId: String?, end: TaskState, blocked: Boolean) {
+        val reason = describe(end).second
+        val result = runCatching { ScheduledCaseRuntime.finishReport(this, key, attempt, runId, end, blocked, reason) }
+            .onFailure { Log.w(TAG, "could not finish scheduled test report", it) }.getOrNull()
+        runCatching { TriggerRuntime.finishScheduledCase(this, key, result?.passed == true, result?.runId, reason) }
+            .onFailure { Log.w(TAG, "could not record scheduled test result", it) }
     }
 
     /**
@@ -649,6 +702,7 @@ class TaskService : Service() {
         run.handoffUnconsumed(cancelled = true)
         run.mcpExternalId?.let { (application as com.wangzan101.mika.MikaApp).remoteTasks.ended(it, TaskState.Cancelled, run.steers.value, run.runId.value, run.sharedFiles.value) }
         run.end(TaskState.Cancelled)
+        finishScheduledCase(run, TaskState.Cancelled)
         recordTurn(ConversationStore.shared(this), run, TaskState.Cancelled, null)
         publishRuns()
         center.queued().forEachIndexed { i, q -> q.queue(i + 1) }
@@ -1063,6 +1117,7 @@ class TaskService : Service() {
         private const val EXTRA_TRIGGER_ACTION = "trigger_action"
         private const val EXTRA_TRIGGER_THREAD = "trigger_thread"
         private const val EXTRA_TRIGGER_CONDITION = "trigger_condition"
+        private const val EXTRA_SCHEDULED_CASE = "scheduled_case"
         private const val EXTRA_MCP_ID = "mcp_id"
         private const val EXTRA_ATTENDANCE = "attendance"
         private const val EXTRA_CHANNEL_ID = "channel_id"
@@ -1151,14 +1206,20 @@ class TaskService : Service() {
         }
 
         /** [checkGoal] 是只读检查目标,[condition] 是给人看的用户条件原文;动作仍使用 [goal]。 */
-        fun startTrigger(context: Context, goal: String, threadId: String, windowKey: String,
-            checkGoal: String? = null, condition: String? = null) {
-            if (FeatureFlags.get(context).quitRequested()) return
+        internal fun startTrigger(context: Context, goal: String, threadId: String, windowKey: String,
+            checkGoal: String? = null, condition: String? = null, scheduledCase: ScheduledCaseAttempt? = null) {
+            if (FeatureFlags.get(context).quitRequested()) {
+                if (scheduledCase != null) throw ScheduledCaseBlocked(R.string.mp_plan_app_closed)
+                return
+            }
             val checking = checkGoal != null
             context.startForegroundService(Intent(context, TaskService::class.java).setAction(ACTION_START_TRIGGER)
                 .putExtra(EXTRA_GOAL, checkGoal ?: goal).putExtra(EXTRA_CONVERSATION, threadId)
                 .putExtra(EXTRA_TRIGGER_KEY, windowKey).putExtra(EXTRA_TRIGGER_THREAD, threadId)
-                .apply { if (checking) putExtra(EXTRA_TRIGGER_ACTION, goal).putExtra(EXTRA_TRIGGER_CONDITION, condition) })
+                .apply {
+                    if (checking) putExtra(EXTRA_TRIGGER_ACTION, goal).putExtra(EXTRA_TRIGGER_CONDITION, condition)
+                    scheduledCase?.let { putExtra(EXTRA_SCHEDULED_CASE, Json.encodeToString(it)) }
+                })
         }
 
         /** 渠道交来的任务保留回复地址；消息编号由登记处持久化去重。 */

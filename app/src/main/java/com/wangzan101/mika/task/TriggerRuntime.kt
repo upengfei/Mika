@@ -13,9 +13,13 @@ import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.R
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.core.agent.Turn
+import com.wangzan101.mika.testworkspace.ScheduledCaseBlocked
+import com.wangzan101.mika.testworkspace.ScheduledCaseAttempt
+import com.wangzan101.mika.testworkspace.ScheduledCaseRuntime
 import com.wangzan101.mika.ui.MainActivity
 import com.wangzan101.mika.core.trigger.Scheduled
 import com.wangzan101.mika.core.trigger.TriggerDefinition
@@ -33,11 +37,17 @@ import java.io.File
 import java.time.ZoneId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** 安卓闹钟的薄壳；时间与去重由持久化 TriggerStore 决定，闹钟广播可以重复来。 */
 object TriggerRuntime {
     private var recovered = false
+    private val _historyChanges = MutableStateFlow(0L)
+    internal val historyChanges = _historyChanges.asStateFlow()
+    private fun historyChanged() { _historyChanges.update { it + 1 } }
     /** 存下并布置闹钟;系统没准许准时闹钟(到点可能不准时或起不来)时引导用户去开一次,结果里照实说有没有提示到。 */
     @Synchronized fun schedule(context: Context, definition: TriggerDefinition, replaceExisting: Boolean = false): Scheduled {
         val store = store(context)
@@ -95,6 +105,7 @@ object TriggerRuntime {
             return
         }
         engine(context, store(context)).fire(System.currentTimeMillis())
+        historyChanged()
     }
 
     /** 设备时区变化后,跟随旧设备时区的当地时间计划重算到新时区;显式钉了其他时区的不动。没有基线(首次使用)就只记下当前时区。 */
@@ -121,6 +132,16 @@ object TriggerRuntime {
         engine(context, store).rearm(System.currentTimeMillis())
     }
 
+    @Synchronized internal fun finishScheduledCase(context: Context, key: String, passed: Boolean,
+        reportId: String?, reason: String) {
+        val store = store(context)
+        val state = if (passed) TriggerWindowState.Delivered else TriggerWindowState.Failed
+        if (store.mark(key, state, reportId?.let(ScheduledCaseRuntime::reportReference) ?: reason.take(160))) {
+            historyChanged()
+            engine(context, store).rearm(System.currentTimeMillis())
+        }
+    }
+
     @Synchronized fun interrupted(context: Context, key: String, reason: String) {
         val store = store(context)
         if (!store.mark(key, TriggerWindowState.Unknown, reason)) return
@@ -138,6 +159,7 @@ object TriggerRuntime {
         val window = store.windows().firstOrNull { it.key == key && it.state == TriggerWindowState.Dispatched } ?: return
         if (outcome is ConditionOutcome.Error) {
             store.mark(window.key, TriggerWindowState.Failed, outcome.reason)
+            historyChanged()
             return
         }
         outcome as ConditionOutcome.Checked
@@ -146,11 +168,13 @@ object TriggerRuntime {
         store.upsert(decision.next)
         if (!decision.fire) {
             store.mark(window.key, TriggerWindowState.Skipped, decision.reason)
+            historyChanged()
             return
         }
         store.mark(window.key, TriggerWindowState.ActionDispatched)
-        try { TaskService.startTrigger(context, goal, threadId, key, null, null) }
+        try { dispatch(context, trigger, key, checkCondition = false, goal = goal, threadId = threadId) }
         catch (e: Exception) { reportStartFailure(context, store, trigger, window.key, e, before = trigger) }
+        historyChanged()
     }
 
     @Synchronized fun list(context: Context): List<TriggerDefinition> = store(context).all()
@@ -189,8 +213,7 @@ object TriggerRuntime {
         val window = store.claimNow(id, System.currentTimeMillis()) ?: error(tr(R.string.trigger_busy))
         try {
             if (trigger.reminderText != null) deliverReminder(context, store, trigger, window.key)
-            else TaskService.startTrigger(context, trigger.goal, trigger.threadId, window.key,
-                trigger.conditionCheckGoal(ZoneId.systemDefault()), trigger.conditionGoal)
+            else dispatch(context, trigger, window.key)
             store.mark(window.key, TriggerWindowState.Dispatched)
         } catch (e: Exception) {
             reportStartFailure(context, store, trigger, window.key, e)
@@ -209,6 +232,12 @@ object TriggerRuntime {
                 if (trigger?.reminderText != null) {
                     runCatching { deliverReminder(context, store, trigger, it.key) }
                         .onFailure { error -> store.mark(it.key, TriggerWindowState.Unknown, error::class.simpleName) }
+                } else if (trigger?.testCase != null) {
+                    val reason = tr(R.string.trigger_interrupted_body)
+                    val report = runCatching { recoverCaseReport(context, trigger, it.key, reason) }
+                        .onFailure { error -> Log.w("MikaTrigger", "could not recover scheduled test report", error) }.getOrNull()
+                    store.mark(it.key, if (report?.passed == true) TriggerWindowState.Delivered else TriggerWindowState.Unknown,
+                        report?.runId?.let(ScheduledCaseRuntime::reportReference) ?: reason)
                 } else {
                     store.mark(it.key, TriggerWindowState.Unknown, "process restarted before result was confirmed")
                     if (trigger != null && !hasSavedResult(context, it.key))
@@ -221,13 +250,32 @@ object TriggerRuntime {
         return store
     }
 
+    private fun recoverCaseReport(context: Context, plan: TriggerDefinition, key: String, reason: String): ScheduledCaseRuntime.Result {
+        val saved = FileRunStateStore(File(context.filesDir, "runs-v3.json")).all().lastOrNull {
+            it.triggerWindowKey == key && ScheduledCaseRuntime.matchesGoal(it.goal, key)
+        }
+        return ScheduledCaseRuntime.recoverReport(context, key, ScheduledCaseAttempt(plan.goal, requireNotNull(plan.testCase)),
+            saved?.recordId, reason)
+    }
+
     private fun engine(context: Context, store: FileTriggerStore) = TriggerEngine(store,
         { at -> arm(context, at) }, isIdle = { !((context.applicationContext as MikaApp).taskState.busy.value) }) { trigger, window ->
             if (trigger.reminderText != null) deliverReminder(context, store, trigger, window.key)
-            else try { TaskService.startTrigger(context, trigger.goal, trigger.threadId, window.key,
-                    trigger.conditionCheckGoal(ZoneId.systemDefault()), trigger.conditionGoal) }
+            else try { dispatch(context, trigger, window.key) }
                 catch (e: Exception) { reportStartFailure(context, store, trigger, window.key, e); throw e }
         }
+
+    private fun dispatch(context: Context, plan: TriggerDefinition, key: String, checkCondition: Boolean = true,
+        goal: String = plan.goal, threadId: String = plan.threadId) {
+        val checkGoal = if (checkCondition) plan.conditionCheckGoal(ZoneId.systemDefault()) else null
+        val binding = plan.testCase
+        val actionGoal = if (binding != null && checkGoal == null) {
+            if (BuildConfig.BUILD_TYPE != "workspace") throw ScheduledCaseBlocked(R.string.mp_plan_unsupported)
+            ScheduledCaseRuntime.prepare(context, binding, key)
+        } else goal
+        TaskService.startTrigger(context, actionGoal, threadId, key, checkGoal, plan.conditionGoal,
+            binding?.let { ScheduledCaseAttempt(plan.goal, it) })
+    }
 
     private fun deliverReminder(context: Context, store: FileTriggerStore, trigger: TriggerDefinition, key: String) {
         val text = trigger.reminderText ?: return
@@ -243,9 +291,15 @@ object TriggerRuntime {
 
     private fun reportStartFailure(context: Context, store: FileTriggerStore, trigger: TriggerDefinition,
         key: String, error: Exception, before: TriggerDefinition? = null) {
-        val message = tr(R.string.trigger_not_started_body)
+        val message = if (error is ScheduledCaseBlocked) error.localized() else tr(R.string.trigger_not_started_body)
         Log.w("MikaTrigger", "scheduled task could not start", error)
-        store.mark(key, TriggerWindowState.Failed, tr(R.string.trigger_start_failed))
+        val reportId = trigger.testCase?.let { binding ->
+            runCatching { ScheduledCaseRuntime.recordWithoutActions(context, trigger.goal, binding, key,
+                if (error is ScheduledCaseBlocked) "blocked" else "failed", message) }
+                .onFailure { Log.w("MikaTrigger", "could not record scheduled test", it) }.getOrNull()
+        }
+        store.mark(key, TriggerWindowState.Failed, reportId?.let(ScheduledCaseRuntime::reportReference)
+            ?: if (trigger.testCase == null) tr(R.string.trigger_start_failed) else message)
         if (before != null) store.get(trigger.id)?.let { store.upsert(it.revertFire(before)) }
         val conversations = ConversationStore.shared(context)
         val runId = "schedule-failed:$key"

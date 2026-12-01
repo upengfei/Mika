@@ -45,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wangzan101.mika.R
+import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.core.trigger.ConditionNotify
 import com.wangzan101.mika.core.trigger.PlanDraft
 import com.wangzan101.mika.core.trigger.PlanRepeat
@@ -109,13 +111,20 @@ fun PlanEditorDialog(
         mutableStateOf(original?.toPlanDraft() ?: initialDraft ?: newPlanDraft(System.currentTimeMillis()))
     }
     var attempted by remember(original?.id) { mutableStateOf(false) }
+    val context = LocalContext.current
+    val workspace = BuildConfig.BUILD_TYPE == "workspace"
+    var caseMode by remember(original?.id, initialDraft) { mutableStateOf(draft.testCase != null) }
+    var taskContent by remember(original?.id, initialDraft) { mutableStateOf(draft.content.takeUnless { caseMode }.orEmpty()) }
+    var pickingCase by remember { mutableStateOf(false) }
     // 点日历/时钟图标时打开的选择器;选完日期接着选时间,都确认后才写回草稿。
     var pickingDate by remember(original?.id) { mutableStateOf(false) }
     var pickingTime by remember(original?.id) { mutableStateOf<TimeTarget?>(null) }
     val pickerZone = runCatching { ZoneId.of(draft.zone.trim()) }.getOrElse { ZoneId.systemDefault() }
     val clockEntries = planClockEntries(draft.clock).orEmpty()
+    fun plan() = editedTrigger(draft, original, newId, newThreadId, System.currentTimeMillis())
     val candidate = runCatching {
-        editedTrigger(draft, original, newId, newThreadId, System.currentTimeMillis())
+        require(!caseMode || draft.testCase != null)
+        plan()
     }
     val preview = candidate.getOrNull()
 
@@ -178,19 +187,29 @@ fun PlanEditorDialog(
             KeyboardDismissArea {
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     SegmentedControl(
-                        listOf(tr(R.string.plans_task_mode), tr(R.string.plans_reminder_mode)),
-                        if (draft.reminder) 1 else 0,
+                        listOf(tr(R.string.plans_task_mode), tr(R.string.plans_reminder_mode)) +
+                            if (workspace) listOf(tr(R.string.mp_plan_case_mode)) else emptyList(),
+                        if (caseMode) 2 else if (draft.reminder) 1 else 0,
                         onSelect = { selected ->
+                            if (!caseMode) taskContent = draft.content
+                            val wasCase = caseMode
+                            caseMode = selected == 2
                             draft = draft.copy(
+                                content = if (caseMode) draft.content.takeIf { wasCase }.orEmpty() else taskContent,
                                 reminder = selected == 1,
+                                testCase = draft.testCase.takeIf { caseMode },
                                 condition = if (selected == 1) "" else draft.condition,
                                 cooldownMinutes = if (selected == 1) "" else draft.cooldownMinutes,
                             )
                         },
-                        tags = listOf("plan-editor-task", "plan-editor-reminder"),
+                        tags = listOf("plan-editor-task", "plan-editor-reminder") + if (workspace) listOf("plan-editor-case") else emptyList(),
                     )
                     Spacer(Modifier.height(10.dp))
-                    PlanField(
+                    if (caseMode) {
+                        TextButton(onClick = { pickingCase = true }, modifier = Modifier.testTag("plan-editor-pick-case")) {
+                            Text(draft.content.ifBlank { tr(R.string.mp_plan_pick_case) })
+                        }
+                    } else PlanField(
                         draft.content,
                         { draft = draft.copy(content = it) },
                         tr(if (draft.reminder) R.string.plans_content_reminder else R.string.plans_content_task),
@@ -324,7 +343,7 @@ fun PlanEditorDialog(
                         val reason = (candidate.exceptionOrNull() as? PlanValidationException)?.reason
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            reason?.let { planValidationText(it) } ?: tr(R.string.op_failed),
+                            if (caseMode && draft.testCase == null) tr(R.string.mp_plan_pick_required) else reason?.let { planValidationText(it) } ?: tr(R.string.op_failed),
                             Modifier.testTag("plan-editor-error"),
                             style = MikaType.Caption,
                             color = MikaTheme.colors.bad,
@@ -338,7 +357,8 @@ fun PlanEditorDialog(
                 modifier = Modifier.testTag("plan-editor-save"),
                 onClick = {
                     val saved = runCatching {
-                        editedTrigger(draft, original, newId, newThreadId, System.currentTimeMillis())
+                        require(!caseMode || draft.testCase != null)
+                        plan()
                     }
                     if (saved.isFailure) attempted = true
                     else onSave(saved.getOrThrow())
@@ -347,6 +367,10 @@ fun PlanEditorDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text(tr(R.string.cancel)) } },
     )
+    if (pickingCase) ScheduledCasePicker(context, onDismiss = { pickingCase = false }) { binding, title ->
+        draft = draft.copy(testCase = binding, content = title)
+        pickingCase = false
+    }
 }
 
 @Composable

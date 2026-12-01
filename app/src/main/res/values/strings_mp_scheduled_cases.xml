@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mp_plan_case_mode" translatable="false">运行用例</string>
+    <string name="mp_plan_pick_case" translatable="false">选择测试用例</string>
+    <string name="mp_plan_pick_required" translatable="false">请选择测试用例。</string>
+    <string name="mp_plan_search_cases" translatable="false">搜索用例</string>
+    <string name="mp_plan_all_projects" translatable="false">所有项目</string>
+    <string name="mp_plan_all_suites" translatable="false">所有套件</string>
+    <string name="mp_plan_no_matches" translatable="false">没有匹配且已指定被测应用的用例。</string>
+    <string name="mp_plan_case_title" translatable="false">%1$s · v%2$d</string>
+    <string name="mp_plan_report_link" translatable="false">%1$s · 查看报告</string>
+    <string name="mp_plan_report_unavailable" translatable="false">运行报告已删除或不可用。</string>
+    <string name="mp_plan_blocked_reason" translatable="false">固定回归受阻：%1$s</string>
+    <string name="mp_plan_case_deleted" translatable="false">用例已删除。</string>
+    <string name="mp_plan_archived" translatable="false">用例或项目已归档。</string>
+    <string name="mp_plan_revision_unavailable" translatable="false">绑定的用例版本不可用。</string>
+    <string name="mp_plan_no_target" translatable="false">用例未指定被测应用。</string>
+    <string name="mp_plan_target_unavailable" translatable="false">被测应用未安装或不可用。</string>
+    <string name="mp_plan_target_changed" translatable="false">被测应用不可用，或版本在排队期间发生变化。</string>
+    <string name="mp_plan_unsupported" translatable="false">当前版本不支持定时测试用例。</string>
+    <string name="mp_plan_app_closed" translatable="false">Shike 已退出。</string>
+    <string name="mp_plan_no_evidence" translatable="false">未能保存执行证据，无法确认测试通过。</string>
+</resources>

@@ -129,11 +129,8 @@ class TestExecutionService private constructor(
             contract.steps.forEachIndexed { index, step -> append("${index + 1}. ${step.instruction.testInstruction(mode)}\n") }
         }
         append("\nTest task id: ").append(contract.id)
-        append("\nTest case id: ").append(caseId)
-        append("\nTest case version: ").append(caseVersion)
-        append("\nTest execution id: ").append(executionId)
+        appendTestRunIdentity(caseId, caseVersion, executionId, mode)
         routeId?.let { append("\nTest route id: ").append(it) }
-        mode?.let { append("\nTest run mode: ").append(it.name) }
         if (mode == TestRunMode.Exploration) {
             contract.targetApp?.let { append("\nTest exploration target: ").append(it) }
             append("\n只在指定测试应用内探索。遇到权限或前置条件无法满足时停止并如实记录。")
@@ -145,8 +142,15 @@ class TestExecutionService private constructor(
 }
 
 // Keep generated identity lines distinct from user-authored instructions.
-private fun String.testInstruction(mode: TestRunMode?): String = if (mode == null) this else
+internal fun String.testInstruction(mode: TestRunMode?): String = if (mode == null) this else
     lineSequence().joinToString("\n") { if (it.trimStart().startsWith("Test ")) "› $it" else it }
+
+internal fun StringBuilder.appendTestRunIdentity(caseId: String, version: Int, executionId: String, mode: TestRunMode?) {
+    append("\nTest case id: ").append(caseId)
+    append("\nTest case version: ").append(version)
+    append("\nTest execution id: ").append(executionId)
+    mode?.let { append("\nTest run mode: ").append(it.name) }
+}
 
 data class TestScheduleReceipt(val scheduleId: String, val firstAtMs: Long, val intervalMs: Long)
 
@@ -178,6 +182,12 @@ class TestRunRepository(
     }
     fun testRuns() = list().filter { identity(it.goal) != null }
     fun identity(goal: String): TestRunIdentity? = parseTestRunIdentity(goal)
+
+    internal fun finishedRun(runId: String): RunSummary? = synchronized(RunStore.evidenceLock) {
+        if (!RUN_ID.matches(runId)) return@synchronized null
+        (store.summary(runId) ?: archiveRoot?.resolve(runId)?.let(::readSummary))
+            ?.takeIf { it.endedAtMs != null && identity(it.goal) != null }
+    }
 
     fun deleteRun(runId: String) = synchronized(RunStore.evidenceLock) {
         require(RUN_ID.matches(runId)) { "invalid run id" }

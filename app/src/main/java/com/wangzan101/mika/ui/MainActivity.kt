@@ -419,6 +419,7 @@ private fun MikaRoot(
     }
     var runId by rememberSaveable { mutableStateOf<String?>(null) }
     var reportRunId by rememberSaveable { mutableStateOf<String?>(null) }
+    var scheduledReportId by rememberSaveable { mutableStateOf<String?>(null) }
     var playbackScreenshotId by rememberSaveable { mutableStateOf<Int?>(null) }
     var sourceRunId by rememberSaveable { mutableStateOf<String?>(null) }
     var sourceLegacyText by rememberSaveable { mutableStateOf<String?>(null) }
@@ -754,10 +755,15 @@ private fun MikaRoot(
             }
             SourceScreen(vm, back)
         }
-        Route.Plans -> PlansScreen(context, onBack = back, onOpenConversation = {
-            app.chat.openConversation(it)
-            nav.reset()
-        })
+        Route.Plans -> screenStates.SaveableStateProvider(Route.Plans.name) {
+            PlansScreen(context, onBack = back, onOpenConversation = {
+                app.chat.openConversation(it)
+                nav.reset()
+            }, onOpenTestReport = { id ->
+                scheduledReportId = id
+                nav.push(Route.TestRunReport)
+            })
+        }
         Route.Teach -> TeachScreen(
             app.teach,
             onBack = { nav.back() },
@@ -766,7 +772,9 @@ private fun MikaRoot(
                 nav.push(Route.Memory)
             },
         )
-        Route.TestWorkspace -> screenStates.SaveableStateProvider(Route.TestWorkspace.name) {
+        Route.TestWorkspace, Route.TestRunReport -> screenStates.SaveableStateProvider(
+            if (nav.current == Route.TestRunReport) "${Route.TestRunReport.name}:$scheduledReportId" else Route.TestWorkspace.name,
+        ) {
             TestWorkspaceScreen(
                 context = context,
                 taskState = app.taskState,
@@ -781,6 +789,8 @@ private fun MikaRoot(
                 onSettings = { nav.push(Route.Settings) },
                 onPhoneSetup = { nav.push(Route.PhoneSetup) },
                 onRunTimeline = { id -> runId = id; nav.push(Route.Run) },
+                onPlans = { nav.push(Route.Plans) },
+                initialReportId = scheduledReportId.takeIf { nav.current == Route.TestRunReport },
             )
         }
         Route.Screens -> ScreensScreen(app.taskState, onBack = back, onOpenConversation = {

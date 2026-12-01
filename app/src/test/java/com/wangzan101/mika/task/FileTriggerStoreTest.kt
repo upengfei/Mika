@@ -6,6 +6,7 @@ import com.wangzan101.mika.core.trigger.TriggerSource
 import com.wangzan101.mika.core.trigger.TriggerWindowState
 import com.wangzan101.mika.core.trigger.TriggerSnapshot
 import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.IOException
@@ -16,12 +17,46 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FileTriggerStoreTest {
+    @Test fun caseBindingSurvivesReopenAndCannotRunAsALegacyCommand() {
+        val file = Files.createTempDirectory("trigger-case").resolve("triggers.json").toFile()
+        val plan = TriggerDefinition("case-plan", "thread", "登录验证 · v2", 1000, conditionGoal = "商店已营业",
+            testCase = com.wangzan101.mika.core.trigger.ScheduledTestCase("case-login", 2, "fingerprint"))
+        FileTriggerStore(file).upsert(plan)
+        assertEquals(plan, FileTriggerStore(file).get(plan.id))
+        val legacy = Json.decodeFromString<TriggerSnapshot>(file.readText()).triggers.single()
+        assertEquals(null, legacy.testCase)
+        assertEquals(false, legacy.enabled)
+        assertTrue(legacy.reminderText?.isNotBlank() == true)
+        // Simulate an older writer saving an unrelated plan and rewriting .conditions.
+        val legacySnapshot = TriggerSnapshot(listOf(legacy, TriggerDefinition("other", "thread", "other", 2000)), emptyList())
+        file.writeText(Json.encodeToString(legacySnapshot))
+        File(file.parentFile, "triggers.json.conditions").writeText("""{"states":{"other":{}}}""")
+        assertEquals(plan, FileTriggerStore(file).get(plan.id))
+    }
+
     @Test fun failedSidecarWriteKeepsPreviousScheduleInMemoryAndOnDisk() {
         assertInterruptedEditKeepsPreviousSchedule("triggers.json.conditions.tmp")
     }
 
     @Test fun failedPrimaryWriteKeepsPreviousScheduleInMemoryAndOnDisk() {
         assertInterruptedEditKeepsPreviousSchedule("triggers.json.tmp")
+    }
+
+    @Test fun failedOneShotClaimDoesNotDisableTheScheduledCase() {
+        val file = Files.createTempDirectory("trigger-case-claim").resolve("triggers.json").toFile()
+        val store = FileTriggerStore(file)
+        val plan = TriggerDefinition("case-plan", "thread", "登录验证 · v2", 1000,
+            testCase = com.wangzan101.mika.core.trigger.ScheduledTestCase("case-login", 2, "fingerprint"))
+        store.upsert(plan)
+        val blocker = File(file.parentFile, "triggers.json.tmp")
+        assertTrue(blocker.mkdir())
+        assertThrows(IOException::class.java) { store.claimDue(1000) }
+        assertEquals(plan, FileTriggerStore(file).get(plan.id))
+        assertTrue(FileTriggerStore(file).windows().isEmpty())
+
+        assertTrue(blocker.delete())
+        assertEquals(1, FileTriggerStore(file).claimDue(1000).size)
+        assertEquals(false, FileTriggerStore(file).get(plan.id)?.enabled)
     }
 
     private fun assertInterruptedEditKeepsPreviousSchedule(blockedWrite: String) {

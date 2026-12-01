@@ -42,6 +42,7 @@ data class PlanDraft(
     val enabled: Boolean = true,
     val notifyWhen: ConditionNotify = ConditionNotify.BecomesMet,
     val cooldownMinutes: String = "",
+    val testCase: ScheduledTestCase? = null,
 )
 
 private val EDIT_TIME: DateTimeFormatter = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm")
@@ -105,6 +106,7 @@ fun TriggerDefinition.toPlanDraft(): PlanDraft {
         enabled = enabled,
         notifyWhen = notifyWhen,
         cooldownMinutes = cooldownMs?.let { (it / 60_000).toString() }.orEmpty(),
+        testCase = testCase,
     )
 }
 
@@ -221,6 +223,7 @@ fun editedTrigger(
         calendarTimes = calendarTimes,
         notifyWhen = draft.notifyWhen,
         cooldownMs = cooldownMs,
+        testCase = draft.testCase,
     )
     return if (original == null) updated else updated.withConditionHistoryFrom(original)
 }

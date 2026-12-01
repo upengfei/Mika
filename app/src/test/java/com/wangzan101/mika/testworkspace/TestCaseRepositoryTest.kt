@@ -7,6 +7,7 @@ import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Assert.fail
 import org.junit.Test
 
@@ -17,6 +18,46 @@ class TestCaseRepositoryTest {
         command = command,
         modelPolicy = TestModelPolicy("fixed-model", "prompt-1"),
     )
+
+    @Test fun scheduledWindowsKeepTheirPinnedRevisionAndSeparateSnapshots() {
+        val repository = TestCaseRepository(Files.createTempDirectory("scheduled-case").toFile(), legacyTasksDir = FileAbsent)
+        val original = contract().copy(targetApp = "com.example.shop")
+        val saved = repository.createCase(original)
+        val binding = saved.current.scheduledBinding(saved.id)
+        val firstId = ScheduledCaseRuntime.executionId("plan:1000")
+        val secondId = ScheduledCaseRuntime.executionId("plan:2000")
+        repository.prepareScheduledExecution(binding, firstId, ::installed)
+        repository.revise(saved.id, original.copy(command = "Updated checkout"))
+
+        val next = repository.prepareScheduledExecution(binding, secondId, ::installed)
+        assertEquals(original, next.contract)
+        assertEquals(1, next.caseVersion)
+        assertEquals(TestRunMode.Regression, next.mode)
+        assertEquals(setOf(firstId, secondId), repository.executions(saved.id).map { it.executionId }.toSet())
+        assertThrows(IllegalStateException::class.java) { repository.prepareScheduledExecution(binding, firstId, ::installed) }
+    }
+
+    @Test fun scheduledCaseBecomesUnavailableAfterArchivingOrReplacingIt() {
+        val repository = TestCaseRepository(Files.createTempDirectory("scheduled-blocked").toFile(), legacyTasksDir = FileAbsent)
+        val project = repository.createProject("Shop")
+        val suite = repository.createSuite(project.id, "Checkout")
+        val saved = repository.createCase(contract().copy(targetApp = "com.example.shop"), project.id, suite.id)
+        val binding = saved.current.scheduledBinding(saved.id)
+        repository.prepareScheduledExecution(binding, "queued", ::installed)
+
+        repository.archive(saved.id, true)
+        assertThrows(ScheduledCaseBlocked::class.java) { repository.requireScheduledRevision(binding) }
+        repository.archive(saved.id, false)
+        repository.archiveProject(project.id, true)
+        assertThrows(ScheduledCaseBlocked::class.java) { repository.prepareScheduledExecution(binding, "archived", ::installed) }
+        repository.deleteCase(saved.id)
+        assertThrows(ScheduledCaseBlocked::class.java) { repository.requireScheduledRevision(binding) }
+        repository.createCase(contract(command = "Different checkout").copy(targetApp = "com.example.shop"))
+        assertThrows(ScheduledCaseBlocked::class.java) { repository.requireScheduledRevision(binding) }
+        assertEquals(listOf("queued"), repository.executions(saved.id).map { it.executionId })
+    }
+
+    private fun installed(target: String) = TestRunEnvironment(target, "1.0#1", "device", "build")
 
     @Test fun createsHierarchyRevisionsAndKeepsOldRunSnapshot() {
         val root = Files.createTempDirectory("case-repository").toFile()
