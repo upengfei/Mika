@@ -23,6 +23,8 @@ internal object ClickFallback {
         "send", "submit", "pay", "payment", "checkout", "order",
         "delete", "remove", "confirm", "post", "publish", "reply",
     )
+    private val AUTH_WORDS = setOf("login", "logon", "signin")
+    private val AUTH_CJK = setOf("登录", "立即登录", "登入")
 
     /**
      * 开关类按钮:第二条通道再点一次会把刚打开的状态关回去(收藏、关注、点赞、静音),
@@ -64,6 +66,7 @@ internal object ClickFallback {
      * 传 false 的是点下那片里不可点的正文,只查 [MAX_BUTTON_LABEL_LEN] 字以内的。
      */
     fun mayBeOutward(label: String?, resourceId: String?, clickable: Boolean = true): Boolean {
+        if (isLogin(label, resourceId)) return true
         val trimmed = label?.trim().orEmpty()
         val short = trimmed.isNotEmpty() && trimmed.length <= MAX_BUTTON_LABEL_LEN
         if ((short || (clickable && trimmed.isNotEmpty())) && IrreversibleDetector.matchName(trimmed) != null) return true
@@ -74,12 +77,20 @@ internal object ClickFallback {
             if (STATEFUL_CJK.any { it in norm } || norm in STATEFUL_EN) return true
         }
         if (!resourceId.isNullOrBlank()) {
-            val tail = resourceId.substringAfterLast('/')
-            val words = tail.split(ID_SPLIT).map { it.lowercase() }.filter { it.isNotEmpty() }
-            if (words.any { it in OUTWARD_ID_WORDS || it in STATEFUL_EN }) return true
+            if (idWords(resourceId).any { it in OUTWARD_ID_WORDS || it in STATEFUL_EN }) return true
         }
         return false
     }
+
+    fun isLogin(label: String?, resourceId: String?): Boolean {
+        val name = Hant.fold(label.orEmpty()).filter(Char::isLetterOrDigit).lowercase()
+        if (name in AUTH_CJK || name in AUTH_WORDS) return true
+        val words = resourceId?.let(::idWords).orEmpty()
+        return words.any { it in AUTH_WORDS } || words.zipWithNext().any { (first, second) -> first + second in AUTH_WORDS }
+    }
+
+    private fun idWords(resourceId: String) = resourceId.substringAfterLast('/').split(ID_SPLIT)
+        .filter(String::isNotEmpty).map(String::lowercase)
 
     /**
      * 从候选里挑出包含 ([x], [y])、非滚动容器、非 WebView、非对外动作且尺寸不过大的最小可点目标;

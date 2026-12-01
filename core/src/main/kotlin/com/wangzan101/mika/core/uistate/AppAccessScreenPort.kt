@@ -3,8 +3,10 @@ package com.wangzan101.mika.core.uistate
 import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.access.AppAccessPolicy
 import com.wangzan101.mika.core.access.AppAccessState
+import com.wangzan101.mika.core.access.TestTapReceipt
 import com.wangzan101.mika.core.agent.RunProgress
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -155,6 +157,12 @@ class AppAccessScreenPort(
         return value
     }
 
+    private suspend fun checkedTap(tap: suspend () -> ActionResult): ActionResult = checked {
+        tap().also { result ->
+            if (onlyPackage != null && result is ActionResult.Ok) currentCoroutineContext()[TestTapReceipt]?.sent = true
+        }
+    }
+
     /** 窗口在读取期间失去归属时丢掉该次内容，只在重新核实窗口后再读取。 */
     private suspend fun <T> checkedRead(read: suspend () -> T): T {
         if (onlyPackage == null) return checked(read)
@@ -182,10 +190,10 @@ class AppAccessScreenPort(
     override suspend fun checkScreen() = checkedRead { inner.checkScreen() }
 
     // ---------- 在当前屏上的动作 ----------
-    override suspend fun tapRef(ref: String, snapshotId: String) = checked { inner.tapRef(ref, snapshotId) }
-    override suspend fun tapXY(x: Int, y: Int) = checked { inner.tapXY(x, y) }
-    override suspend fun doubleTapRef(ref: String, snapshotId: String) = checked { inner.doubleTapRef(ref, snapshotId) }
-    override suspend fun doubleTapXY(x: Int, y: Int) = checked { inner.doubleTapXY(x, y) }
+    override suspend fun tapRef(ref: String, snapshotId: String) = checkedTap { inner.tapRef(ref, snapshotId) }
+    override suspend fun tapXY(x: Int, y: Int) = checkedTap { inner.tapXY(x, y) }
+    override suspend fun doubleTapRef(ref: String, snapshotId: String) = checkedTap { inner.doubleTapRef(ref, snapshotId) }
+    override suspend fun doubleTapXY(x: Int, y: Int) = checkedTap { inner.doubleTapXY(x, y) }
     override suspend fun typeText(ref: String?, snapshotId: String?, text: String) = checked { inner.typeText(ref, snapshotId, text) }
     override suspend fun clearText(ref: String?, snapshotId: String?) = checked { inner.clearText(ref, snapshotId) }
     override suspend fun typeAt(x: Int, y: Int, text: String) = checked { inner.typeAt(x, y, text) }

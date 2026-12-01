@@ -1,5 +1,6 @@
 package com.wangzan101.mika.testworkspace
 
+import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.record.RunSummary
 import kotlinx.serialization.json.Json
@@ -48,7 +49,10 @@ internal object TestReportCopy {
         "app_in_use_by_other_task" -> "目标应用正被其他任务使用"
         "app_not_found" -> "找不到目标应用"
         "launch_failed" -> "打开应用失败"
-        "app_access_test_target_timeout" -> "两轮等待后仍无法确认目标应用"
+        AppAccessDenied.TEST_TARGET_TIMEOUT -> "两轮等待后仍无法确认目标应用"
+        AppAccessDenied.TEST_TAP_UNVERIFIED -> "点击已发送，后续结果未核实"
+        "login_already_submitted" -> "本次测试已发送登录，请核查结果"
+        "login_single_tap_required" -> "登录按钮只接受单击"
         "app_access_test_scope" -> "当前窗口不在测试应用范围内或归属未确认"
         "app_access_unverified" -> "无法确认当前应用"
         "app_access_unavailable" -> "暂时无法核对应用访问权限"
@@ -68,12 +72,14 @@ internal object TestReportCopy {
     fun toolDetail(event: RunEvent.ToolResult): String {
         val fields = fields(event.resultJson)
         val ok = (fields?.get("ok") as? JsonPrimitive)?.booleanOrNull
+        val error = (fields?.get("error") as? JsonPrimitive)?.content
         val result = when (ok) {
             true -> if (event.changed == false) "已执行，界面未变化" else "已执行"
-            false -> failure((fields?.get("error") as? JsonPrimitive)?.content) ?: "操作未完成"
+            false -> failure(error) ?: "操作未完成"
             null -> "结果未记录"
         }
-        return "第 ${event.step} 步 · ${action(event.tool)} · $result"
+        val evidence = if (error == AppAccessDenied.TEST_TAP_UNVERIFIED && event.screenshotId != null) "（附点击前截图）" else ""
+        return "第 ${event.step} 步 · ${action(event.tool)} · $result$evidence"
     }
 
     fun replayDetail(event: RunEvent.Replay): String {

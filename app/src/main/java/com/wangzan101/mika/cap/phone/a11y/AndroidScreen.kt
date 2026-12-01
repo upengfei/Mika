@@ -1,5 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
+import com.wangzan101.mika.core.access.recordTestTapDispatch
+
 import android.accounts.AccountManager
 import android.app.AlarmManager
 import android.app.PendingIntent
@@ -416,40 +418,68 @@ class AndroidScreen(
 
     // ---------- 动作 ----------
 
+    private var testLoginSubmitted = false
+
+    private fun loginTapBlocked() = ActionResult.Failed("login_already_submitted", hint = "本次测试已发送登录，先读取目标页面核查结果。")
+
+    private suspend fun noteTapSent(login: Boolean) {
+        if (testLaunchTarget == null) return
+        if (login) testLoginSubmitted = true
+        recordTestTapDispatch()
+    }
+
+    private fun testLoginAt(x: Int, y: Int): Boolean = testLaunchTarget != null && read().entries.any { entry ->
+        entry.node.packageName?.toString() == testLaunchTarget &&
+            ClickFallback.isLogin(entry.element.name, entry.locator.resourceId) &&
+            Rect().also(entry.node::getBoundsInScreen).contains(x, y)
+    }
+
     override suspend fun tapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
         val (node, relocatedTo) = resolve(ref, snapshotId) ?: return@withContext ActionResult.Failed("ref_expired")
         val target = ancestorOrSelf(node) { isClickableTarget(it) }
+        val login = testLaunchTarget != null && listOfNotNull(node, target).any {
+            ClickFallback.isLogin(ScreenReader.labelOf(it), it.viewIdResourceName)
+        }
+        if (login && testLoginSubmitted) return@withContext loginTapBlocked()
+        val onSent: suspend () -> Unit = { noteTapSent(login) }
         val rect = Rect().also(node::getBoundsInScreen)
         val touchFallback: suspend (EventClock) -> Boolean = { clock ->
             clock.mark()
             touch(pacing.within(rect.left, rect.top, rect.right, rect.bottom))
         }
-        if (target == null) return@withContext verified(relocatedTo = relocatedTo) {
+        if (target == null) return@withContext verified(relocatedTo = relocatedTo, onSent = onSent) {
             touch(pacing.within(rect.left, rect.top, rect.right, rect.bottom))
         }
         val outward = ClickFallback.mayBeOutward(ScreenReader.labelOf(node), node.viewIdResourceName) ||
             ClickFallback.mayBeOutward(ScreenReader.labelOf(target), target.viewIdResourceName)
-        verified(relocatedTo = relocatedTo, fallback = touchFallback, retryWhenUnchanged = !outward) {
+        verified(relocatedTo = relocatedTo, fallback = touchFallback, retryWhenUnchanged = !outward, onSent = onSent) {
             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
     }
 
     override suspend fun tapXY(x: Int, y: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
-        verified(fallback = { clock -> clickNodeAt(x, y, clock) }) { tapAt(x, y) }
+        val login = testLoginAt(x, y)
+        if (login && testLoginSubmitted) return@withContext loginTapBlocked()
+        verified(fallback = { clock -> clickNodeAt(x, y, clock) }, retryWhenUnchanged = !login,
+            onSent = { noteTapSent(login) }) { tapAt(x, y) }
     }
 
     override suspend fun doubleTapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
         val target = resolve(ref, snapshotId) ?: return@withContext ActionResult.Failed("ref_expired")
+        if (testLaunchTarget != null && ClickFallback.isLogin(ScreenReader.labelOf(target.first), target.first.viewIdResourceName)) {
+            return@withContext ActionResult.Failed("login_single_tap_required", hint = "登录按钮只接受单击。")
+        }
         val rect = android.graphics.Rect().also { target.first.getBoundsInScreen(it) }
-        verified(relocatedTo = target.second) { doubleTapAt(pacing.within(rect.left, rect.top, rect.right, rect.bottom)) }
+        verified(relocatedTo = target.second, onSent = { noteTapSent(false) }) { doubleTapAt(pacing.within(rect.left, rect.top, rect.right, rect.bottom)) }
     }
 
     override suspend fun doubleTapXY(x: Int, y: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
-        verified { doubleTapAt(pacing.near(x, y)) }
+        if (testLoginAt(x, y)) return@withContext ActionResult.Failed("login_single_tap_required", hint = "登录按钮只接受单击。")
+        verified(onSent = { noteTapSent(false) }) { doubleTapAt(pacing.near(x, y)) }
     }
 
     // 双击只能是一次手势里的两笔:分两次下发,中间的回调延迟可能超过系统认双击的时限
@@ -1671,6 +1701,7 @@ class AndroidScreen(
         relocatedTo: String? = null,
         fallback: (suspend (EventClock) -> Boolean)? = null,
         retryWhenUnchanged: Boolean = true,
+        onSent: (suspend () -> Unit)? = null,
         action: suspend () -> Boolean,
     ): ActionResult {
         lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", hintLateSpill(it.opened)) }
@@ -1684,6 +1715,7 @@ class AndroidScreen(
         val changed = withEventClock { clock ->
             clock.mark()
             if (action()) {
+                onSent?.invoke()
                 val retry: (suspend () -> Boolean)? = if (backup != null) {
                     {
                         if (!handedOver() && ScreenReader.topPackage(windows()) == beforePkg && imeBounds() == beforeIme) {
@@ -1693,7 +1725,10 @@ class AndroidScreen(
                 } else null
                 awaitChange(clock, beforeTree, beforeFrame, retry)
             } else if (fallback != null) {
-                if (fallback(clock)) awaitChange(clock, beforeTree, beforeFrame) else null
+                if (fallback(clock)) {
+                    onSent?.invoke()
+                    awaitChange(clock, beforeTree, beforeFrame)
+                } else null
             } else {
                 null
             }

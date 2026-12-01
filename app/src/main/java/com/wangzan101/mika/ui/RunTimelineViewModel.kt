@@ -336,6 +336,9 @@ class RunTimelineViewModel(
             "app_access_unverified" to tr(R.string.err_app_unverified),
             "app_access_unavailable" to tr(R.string.err_app_unavailable),
             "app_access_protected" to tr(R.string.err_app_protected),
+            "app_access_test_scope" to tr(R.string.task_test_target_unverified),
+            com.wangzan101.mika.core.access.AppAccessDenied.TEST_TARGET_TIMEOUT to tr(R.string.task_test_target_unverified),
+            com.wangzan101.mika.core.access.AppAccessDenied.TEST_TAP_UNVERIFIED to tr(R.string.task_test_tap_unverified),
         )
 
         private fun verifierTag(verdict: String) = when (verdict) {

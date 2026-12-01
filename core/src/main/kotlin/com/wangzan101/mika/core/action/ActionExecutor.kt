@@ -1,5 +1,7 @@
 package com.wangzan101.mika.core.action
 
+import com.wangzan101.mika.core.access.AppAccessDenied
+import com.wangzan101.mika.core.access.TestTapReceipt
 import com.wangzan101.mika.core.tool.Risk
 import com.wangzan101.mika.core.gate.ConfirmationGate
 import com.wangzan101.mika.core.gate.Irreversible
@@ -24,6 +26,7 @@ import com.wangzan101.mika.core.tool.ToolExecution
 import com.wangzan101.mika.core.tool.Verb
 import com.wangzan101.mika.core.tool.parseArgs
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -85,9 +88,26 @@ class ActionExecutor(
         }
         // 之后的关卡、判定都按这次调用的那块屏(到这次调用结束)
         tools.aim(call.name, args)
+        val tap = TestTapReceipt().takeIf { verb == Verb.Tap }
+        val started = recorder.now()
         try {
-            return aimed(call, origin, followUp, reads, args, offScreen, verb)
-        } catch (e: com.wangzan101.mika.core.access.AppAccessDenied) {
+            return if (tap == null) aimed(call, origin, followUp, reads, args, offScreen, verb)
+            else withContext(tap) { aimed(call, origin, followUp, reads, args, offScreen, verb) }
+        } catch (e: AppAccessDenied) {
+            if (e.code == AppAccessDenied.TEST_TAP_UNVERIFIED) throw e
+            if (tap?.sent == true) {
+                val stopped = AppAccessDenied(AppAccessDenied.TEST_TAP_UNVERIFIED, e.packageName)
+                val content = buildJsonObject {
+                    put("ok", false); put("error", stopped.code); put("message", stopped.message)
+                    put("executed", true); put("retryable", false); put("verificationError", e.code)
+                }
+                if (origin.policy.recordsRefusal) followUp.refused(content)
+                val shot = tap.beforeFrame?.let(recorder::saveFrame)
+                recorder.result(origin.step, call.name, verb, content, content, null, shot,
+                    recorder.now() - started, origin.policy.source, call.id)
+                // Stop the run, including batch and replay paths that can otherwise fall back to the model.
+                throw stopped
+            }
             val content = buildJsonObject {
                 put("ok", false); put("error", e.code); put("message", e.message); put("retryable", false)
                 e.packageName?.let { put("package", it) }
@@ -255,6 +275,8 @@ class ActionExecutor(
                 guards.pageChanged()
             }
         }
+        val tap = currentCoroutineContext()[TestTapReceipt]?.takeIf { s.verb == Verb.Tap && it.sent }
+        val tapRoute = if (tap != null && policy.routeTargets) routeTarget(call, s.verb, s.origin, resolved) else null
         val (exec, content) = s.followUp.present(resolved, s.before + after)
 
         // 画面:模型单步交给调用方按它的顺序存;子步界面变了才当场存;回放不存
@@ -273,9 +295,10 @@ class ActionExecutor(
         }
         ActivityRecord.of(tools, call.name, s.args, exec, n, policy.source, call.id, recorder.now(), s.outward)?.let(recorder::event)
         if (policy.frames == Frames.WhenChanged && shotId != null) recorder.event(RunEvent.Media(recorder.now(), shotId, n, RunEvent.placeLabel(exec.place)))
-        val seen = if (policy.routeTargets) routeTarget(call, s.verb, s.origin, exec) else null
+        val route = if (tap != null) tapRoute else if (policy.routeTargets) routeTarget(call, s.verb, s.origin, exec) else null
+        route?.event?.let(recorder::event)
         s.traced?.let { recorder.event(RunEvent.State(recorder.now(), "gate_unresolved", "${call.name} $it")) }
-        return ActionOutcome.Ran(exec, s.before, after, content, durationMs, shotId.takeIf { picture != null }, picture, seen)
+        return ActionOutcome.Ran(exec, s.before, after, content, durationMs, shotId.takeIf { picture != null }, picture, route?.seen)
     }
 
     private suspend fun execute(s: Step, sub: SubActions?): ToolExecution {
@@ -291,7 +314,9 @@ class ActionExecutor(
      * 开着回放时记路线要的目标元素和前后锚点(动作后多读一屏,返回它)。
      * 取不到目标、动作却生效了:路线不能缺步,标 incomplete,整条路线不记。
      */
-    private suspend fun routeTarget(call: Part.ToolCall, verb: Verb?, origin: Origin, exec: ToolExecution): ScreenSnapshot? {
+    private data class RouteTarget(val event: RunEvent.ActionTarget, val seen: ScreenSnapshot?)
+
+    private suspend fun routeTarget(call: Part.ToolCall, verb: Verb?, origin: Origin, exec: ToolExecution): RouteTarget? {
         if (!tools.captureTargets || tools.index[call.name]?.routable != true) return null
         // 只有端口明确说「不是密码框」才记原文
         val secret = (exec.content["secret"] as? JsonPrimitive)?.booleanOrNull != false
@@ -302,15 +327,14 @@ class ActionExecutor(
         val ui = tools.interfaces
         val captured = ui.lastActionTarget()
         if (captured == null) {
-            if (effective) recorder.event(RunEvent.ActionTarget(recorder.now(), origin.step, call.name, args, null, none, none, true,
-                callId = call.id, source = source, incomplete = true))
-            return null
+            if (!effective) return null
+            return RouteTarget(RunEvent.ActionTarget(recorder.now(), origin.step, call.name, args, null, none, none, true,
+                callId = call.id, source = source, incomplete = true), null)
         }
         val seen = if (effective) ui.peek() else null
         val after = seen?.let(ui::anchorsAfter) ?: none
-        recorder.event(RunEvent.ActionTarget(recorder.now(), origin.step, call.name, args, captured.first, captured.second, after, effective,
-            callId = call.id, protected = ui.lastActionProtected(), source = source))
-        return seen
+        return RouteTarget(RunEvent.ActionTarget(recorder.now(), origin.step, call.name, args, captured.first, captured.second, after, effective,
+            callId = call.id, protected = ui.lastActionProtected(), source = source), seen)
     }
 
     /** 作用在 Mika 自己身上:不做;模型单步照常拿到说明、记进运行记录。 */

@@ -1091,7 +1091,7 @@ class TaskRun(
                 .also { fastReplay = it } else RunExtensions.None
             val identityPrompt = SystemPrompt.identity()
             val reportPrompt = if (BuildConfig.BUILD_TYPE == "workspace" && parseTestRunIdentity(goal) != null) {
-                identityPrompt + "\n\n测试执行的进度、验收标准、失败原因和最终运行报告一律使用简体中文。引用应用名称、控件原文和错误编号时保留原文。"
+                identityPrompt + "\n\n" + com.wangzan101.mika.core.prompt.Prompts.role("test_workspace_report")
             } else identityPrompt
             val agent = AgentLoop(
                 model, tools,

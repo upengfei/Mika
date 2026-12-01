@@ -48,6 +48,12 @@ class ClickFallbackTest {
         assertNull(ClickFallback.pickTarget(900, 2160, w, h, listOf(sendBtn)))
     }
 
+    @Test fun loginButtonsAreNotRetriedOnSecondChannel() {
+        assertTrue(ClickFallback.mayBeOutward("立即登录", null))
+        assertTrue(ClickFallback.mayBeOutward("Sign in", null))
+        assertTrue(ClickFallback.mayBeOutward(null, "com.app:id/btn_sign_in"))
+    }
+
     /** 开关类按钮点第二次会把刚打开的状态关回去(自绘图标在画面上又看不出变化),只能靠名字拦。 */
     @Test fun statefulTogglesAreNotRetriedOnSecondChannel() {
         assertTrue(ClickFallback.mayBeOutward("收藏", null))

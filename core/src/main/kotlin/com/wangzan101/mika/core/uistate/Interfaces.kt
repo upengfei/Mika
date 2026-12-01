@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.uistate
 
+import com.wangzan101.mika.core.access.TestTapReceipt
 import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.replay.Anchors
 import com.wangzan101.mika.core.replay.Selector
@@ -22,6 +23,7 @@ import com.wangzan101.mika.core.visual.Shots
 import com.wangzan101.mika.core.vision.LocateResult
 import com.wangzan101.mika.core.vision.Locator
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
@@ -172,6 +174,7 @@ internal class Interfaces(
             com.wangzan101.mika.core.record.PlaybackCapture(frame, null,
                 com.wangzan101.mika.core.record.PlaybackMark.of(tool.verb, checked, element, snap))
         } else null
+        if (tool.verb == Verb.Tap) currentCoroutineContext()[TestTapReceipt]?.beforeFrame = playback?.before
         return Prep(session, probe, aimed, playback)
     }
 

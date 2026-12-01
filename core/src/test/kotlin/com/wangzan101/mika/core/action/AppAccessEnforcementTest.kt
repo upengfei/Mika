@@ -2,6 +2,7 @@ package com.wangzan101.mika.core.action
 
 import com.wangzan101.mika.core.access.*
 import com.wangzan101.mika.core.agent.AgentLoop
+import com.wangzan101.mika.core.agent.SpeedFlags
 import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.assembly.toolDispatcher
 import com.wangzan101.mika.core.guard.OperationGuards
@@ -12,14 +13,82 @@ import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.ToolSpec
+import com.wangzan101.mika.core.record.RunEvent
+import com.wangzan101.mika.core.record.RunSink
 import com.wangzan101.mika.core.testing.answerReply
 import com.wangzan101.mika.core.tool.FakeScreen
 import com.wangzan101.mika.core.uistate.*
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AppAccessEnforcementTest {
+    @Test fun sentTestTapIsRecordedWhenTheNewWindowCannotBeVerified() = runTest {
+        assertUnverifiedTap(Part.ToolCall("login", "phone_tap", """{"x":100,"y":100}"""))
+    }
+
+    @Test fun batchStopsAfterAnUnverifiedTapAndRecordsItsParentResult() = runTest {
+        val args = """{"steps":[{"tool":"phone_tap","args":{"x":100,"y":100}},{"tool":"phone_tap","args":{"x":100,"y":100}}]}"""
+        val results = assertUnverifiedTap(Part.ToolCall("batch", "do_steps", args))
+        val parent = results.single { it.callId == "batch" }
+        assertEquals("model", parent.source)
+        assertTrue(parent.resultJson.contains("app_access_test_tap_unverified"))
+    }
+
+    private suspend fun TestScope.assertUnverifiedTap(call: Part.ToolCall): List<RunEvent.ToolResult> {
+        val target = "com.example.target"
+        val fixture = FakeScreen()
+        val before = byteArrayOf(1, 2, 3)
+        var taps = 0
+        var calls = 0
+        val native = object : ScreenPort by fixture {
+            override suspend fun snapshot() = fixture.snapshot().copy(packageName = target)
+            override suspend fun peek() = snapshot()
+            override suspend fun screenshotPng(): ByteArray {
+                check(taps == 0) { "cannot capture an unverified window" }
+                return before
+            }
+            override suspend fun tapXY(x: Int, y: Int): ActionResult {
+                taps++
+                return ActionResult.Ok(changed = true)
+            }
+        }
+        val screen = AppAccessScreenPort(native, AppAccessPolicy.ALLOW,
+            packages = { if (taps == 0) listOf(target) else listOf(null) },
+            onlyPackage = target, clock = { testScheduler.currentTime })
+        val model = object : ChatModel {
+            override val capabilities = Capabilities(toolCalls = true, vision = false, contextTokens = 128_000, reasoning = false)
+            override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
+                calls++
+                return ModelReply(listOf(call), StopReason.ToolUse, null)
+            }
+        }
+        val events = mutableListOf<RunEvent>()
+        val screenshots = mutableMapOf<Int, ByteArray>()
+        val sink = object : RunSink {
+            override fun event(e: RunEvent) { events += e }
+            override fun media(mediaId: Int, png: ByteArray) { screenshots[mediaId] = png }
+        }
+        val end = AgentLoop(model, toolDispatcher(screen, recordFrames = true), "BASE", 10, sink = sink, autonomous = true,
+            flags = SpeedFlags(batchSteps = call.name == "do_steps"))
+            .run("点击登录后确认工作台")
+
+        assertTrue("$end", end is TaskState.Failed)
+        assertTrue((end as TaskState.Failed).reason.contains("点击已发送"))
+        assertEquals(1, taps)
+        assertEquals(1, calls)
+        val results = events.filterIsInstance<RunEvent.ToolResult>()
+        val tap = results.single { it.tool == "phone_tap" }
+        assertTrue(tap.resultJson.contains("\"executed\":true"))
+        assertTrue(tap.resultJson.contains("app_access_test_tap_unverified"))
+        assertArrayEquals(before, screenshots[tap.screenshotId])
+        assertEquals("failed", events.filterIsInstance<RunEvent.TaskEnded>().single().outcome)
+        return results
+    }
+
     @Test fun failedTestLaunchKeepsItsErrorWhenTheVirtualDisplayIsEmpty() = runTest {
         var launches = 0
         val native = object : ScreenPort by FakeScreen() {
