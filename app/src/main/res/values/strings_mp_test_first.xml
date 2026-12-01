@@ -8,6 +8,13 @@
     <string name="mp_home_execute" translatable="false">执行测试</string>
     <string name="mp_home_explore" translatable="false">发起 AI 探索</string>
     <string name="mp_home_phone_setup" translatable="false">配置手机操作</string>
+    <string name="mp_home_phone_settings" translatable="false">手机操作设置</string>
+    <string name="mp_phone_setup_intro" translatable="false">手机操作需要启动助手并开启无障碍服务。可用电脑通过 ADB 启动，也可按下面的步骤完成无线配对。</string>
+    <string name="mp_phone_computer_start" translatable="false">用电脑启动</string>
+    <string name="mp_phone_computer_start_summary" translatable="false">适用于模拟器和已通过 ADB 连接的手机</string>
+    <string name="mp_phone_computer_start_instructions" translatable="false">在电脑终端运行 adb devices。设备显示为 device 后，复制并执行下面的命令。这种方式可以跳过无线配对。</string>
+    <string name="mp_phone_computer_start_followup" translatable="false">同时连接多台设备时，在 adb 后加 -s 和目标设备序列号。执行后回到工作台查看手机操作状态，按提示开启无障碍服务。设备重启后需要再次执行。</string>
+    <string name="mp_phone_computer_start_copy" translatable="false">复制启动命令</string>
     <string name="mp_home_model_setup" translatable="false">配置模型</string>
     <string name="mp_home_results" translatable="false">查看结果</string>
     <string name="mp_home_history" translatable="false">运行记录</string>
@@ -23,7 +30,14 @@
     <string name="mp_home_stop" translatable="false">停止测试</string>
     <string name="mp_home_fixed_run" translatable="false">固定回归</string>
     <string name="mp_home_ai_run" translatable="false">用 AI 执行</string>
-    <string name="mp_home_target_package" translatable="false">目标 App 包名</string>
+    <string name="mp_explore_choose_app" translatable="false">选择目标 App</string>
+    <string name="mp_explore_search_apps" translatable="false">搜索应用名或包名</string>
+    <string name="mp_explore_scanning_apps" translatable="false">正在扫描本机应用…</string>
+    <string name="mp_explore_scan_failed" translatable="false">无法读取本机应用列表。</string>
+    <string name="mp_explore_no_apps" translatable="false">没有可启动的测试应用。</string>
+    <string name="mp_explore_no_matching_apps" translatable="false">没有匹配的应用。</string>
+    <string name="mp_explore_retry_scan" translatable="false">重新扫描</string>
+    <string name="mp_explore_target_unavailable" translatable="false">当前设备无法启动 %1$s，请选择其他应用。</string>
     <string name="mp_home_explore_goal" translatable="false">测试目标与停止条件</string>
     <string name="mp_home_start_exploration" translatable="false">开始探索</string>
     <string name="mp_home_draft_review" translatable="false">审核探索用例</string>

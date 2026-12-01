@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.wangzan101.mika.R
+import com.wangzan101.mika.cap.phone.a11y.launchableApps
 import com.wangzan101.mika.core.automation.TestModelPolicy
 import com.wangzan101.mika.core.automation.TestTaskContract
 import com.wangzan101.mika.core.automation.TestTaskContracts
@@ -74,7 +75,9 @@ import java.text.DateFormat
 import java.util.Date
 import java.util.UUID
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.wangzan101.mika.task.TriggerRuntime
 
 private enum class TestWorkspaceSection { Projects, Suites, Cases, History, Reports }
@@ -168,6 +171,17 @@ fun TestWorkspaceScreen(
     var explorationOpen by rememberSaveable { mutableStateOf(false) }
     var explorationGoal by rememberSaveable { mutableStateOf("") }
     var explorationTarget by rememberSaveable { mutableStateOf("") }
+    var explorationPickerOpen by rememberSaveable { mutableStateOf(false) }
+    var explorationScan by remember { mutableStateOf(0) }
+    var explorationApps by remember { mutableStateOf<Result<List<Pair<String, String>>>?>(null) }
+    LaunchedEffect(context, explorationOpen, explorationScan) {
+        explorationApps = null
+        if (explorationOpen) {
+            explorationApps = withContext(Dispatchers.IO) {
+                runCatching { launchableApps(context.packageManager, context.packageName) }
+            }
+        }
+    }
     var awaitingExecution by rememberSaveable { mutableStateOf<String?>(null) }
     var reviewDraft by remember { mutableStateOf<TestTaskContract?>(null) }
     var expectedText by remember { mutableStateOf("") }
@@ -212,6 +226,8 @@ fun TestWorkspaceScreen(
     fun openExploration(goal: String = "", target: String? = selectedProject?.targetApp) {
         explorationGoal = goal
         explorationTarget = target.orEmpty()
+        explorationApps = null
+        explorationPickerOpen = false
         error = null
         explorationOpen = true
     }
@@ -362,7 +378,9 @@ fun TestWorkspaceScreen(
             GroupLabel(stringResource(R.string.mp_home_execute))
             MikaButton(stringResource(R.string.mp_home_explore), { openExploration() }, Modifier.fillMaxWidth(), size = ButtonSize.Medium,
                 enabled = selectedProject != null && !runActive)
-            if (!phoneReady) TextButton(onClick = onPhoneSetup) { Text(stringResource(R.string.mp_home_phone_setup)) }
+            TextButton(onClick = onPhoneSetup) {
+                Text(stringResource(if (phoneReady) R.string.mp_home_phone_settings else R.string.mp_home_phone_setup))
+            }
             if (!modelReady) TextButton(onClick = onModels) { Text(stringResource(R.string.mp_home_model_setup)) }
             GroupLabel(stringResource(R.string.mp_home_results))
             GroupCard {
@@ -724,13 +742,34 @@ fun TestWorkspaceScreen(
         )
     }
 
-    if (explorationOpen) {
+    if (explorationOpen && explorationPickerOpen) {
+        ExplorationAppPicker(
+            installedApps = explorationApps,
+            selectedPackage = explorationTarget,
+            onSelect = { packageName ->
+                explorationTarget = packageName
+                explorationPickerOpen = false
+                error = null
+            },
+            onRetry = { explorationScan++ },
+            onDismiss = { explorationPickerOpen = false },
+        )
+    } else if (explorationOpen) {
+        val selectedApp = explorationApps?.getOrNull()?.firstOrNull { it.first == explorationTarget }
         AlertDialog(
             onDismissRequest = { explorationOpen = false },
             title = { Text(stringResource(R.string.mp_home_explore)) },
             text = {
                 Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(explorationTarget, { explorationTarget = it }, label = { Text(stringResource(R.string.mp_home_target_package)) }, singleLine = true)
+                    ListRow(
+                        MikaIcons.Apps,
+                        selectedApp?.second?.ifBlank { selectedApp.first } ?: stringResource(R.string.mp_explore_choose_app),
+                        subtitle = selectedApp?.first,
+                        onClick = { explorationPickerOpen = true },
+                    ) { RowChevron() }
+                    if (selectedApp == null && explorationTarget.isNotBlank() && explorationApps?.isSuccess == true) {
+                        Text(stringResource(R.string.mp_explore_target_unavailable, explorationTarget), color = MikaTheme.colors.warn)
+                    }
                     OutlinedTextField(explorationGoal, { explorationGoal = it }, label = { Text(stringResource(R.string.mp_home_explore_goal)) }, minLines = 3)
                     if (!phoneReady) TextButton(onClick = { explorationOpen = false; onPhoneSetup() }) { Text(stringResource(R.string.mp_home_phone_setup)) }
                     if (!modelReady) TextButton(onClick = { explorationOpen = false; onModels() }) { Text(stringResource(R.string.mp_home_model_setup)) }
@@ -738,11 +777,12 @@ fun TestWorkspaceScreen(
                 }
             },
             confirmButton = {
-                TextButton(enabled = phoneReady && modelReady && !runActive && explorationGoal.isNotBlank() && explorationTarget.isNotBlank(), onClick = {
+                TextButton(enabled = phoneReady && modelReady && !runActive && explorationGoal.isNotBlank() && selectedApp != null, onClick = {
+                    val packageName = selectedApp?.first ?: return@TextButton
                     val id = "explore-${UUID.randomUUID()}"
                     val contract = TestTaskContract(
                         id = id, name = explorationGoal.trim().take(80), command = explorationGoal.trim(),
-                        targetApp = explorationTarget.trim(), modelPolicy = TestModelPolicy("mika-current", "mp-explore-v1"),
+                        targetApp = packageName, modelPolicy = TestModelPolicy("mika-current", "mp-explore-v1"),
                     )
                     startRun(contract, null, 1, TestRunMode.Exploration)
                 }) { Text(stringResource(R.string.mp_home_start_exploration)) }

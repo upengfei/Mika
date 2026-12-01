@@ -1,6 +1,7 @@
 package com.wangzan101.mika.ui
 
 import com.wangzan101.mika.R
+import com.wangzan101.mika.BuildConfig
 import androidx.compose.ui.res.stringResource
 import com.wangzan101.mika.ui.components.keepsKeyboard
 import com.wangzan101.mika.about.Diagnostics
@@ -228,6 +229,7 @@ fun PhoneSetupScreen(status: SystemStatus, repair: Boolean, onFix: (Fix) -> Unit
         usbCommand = usbCommand,
         onAskUsb = { usbAsked = true },
         onCopyUsbCommand = copyUsbCommand,
+        showComputerStart = BuildConfig.BUILD_TYPE == "workspace",
     )
     // 卡在哪一步都能把诊断信息发给作者:用的是引导页此刻的输入,用户确认过的步骤也在里面
     if (diagnosticsOpen) {
@@ -243,7 +245,8 @@ fun PhoneSetupScreen(status: SystemStatus, repair: Boolean, onFix: (Fix) -> Unit
  * [onDiagnostics] 不为空时底部总有「复制诊断信息」,失败时出错的那一步里也有一个。
  * 除了成功,哪个阶段底部都有「稍后再说」,返回也总能离开:不把用户困在这一页。
  * [scanning] 为真时连接一步说明正在本机找端口;连不上时 [onConnectPort] 收用户填的无线调试端口(已校验 1–65535)。
- * [usbCommand] 不为空时才有「改用电脑启动」:平时不出现,只在无线调试一步有一行「找不到无线调试?」([onAskUsb]);
+ * [showComputerStart] 把电脑启动说明放在步骤之前。[usbCommand] 提供实际安装包对应的命令。
+ * 其他版本在无线调试一步有一行「找不到无线调试?」([onAskUsb]);
  * [SetupView.usbFallback] 为真时,在当前这一步里给一张卡片,是一句说明、命令和复制按钮([onCopyUsbCommand])。
  * [SetupPhase.Unavailable] 时这个环境设置不了手机操作:只有一张说明卡片和「知道了」,不列步骤。
  */
@@ -269,15 +272,30 @@ fun PhoneSetupContent(
     usbCommand: String? = null,
     onAskUsb: () -> Unit = {},
     onCopyUsbCommand: () -> Unit = {},
+    showComputerStart: Boolean = false,
 ) {
     val canRevisit = view.phase == SetupPhase.Guide || view.phase == SetupPhase.Failed
     fun revisitable(step: SetupStep) = canRevisit && step != view.current && step in PhoneSetupFlow.REVISITABLE &&
         view.marks.getValue(step) in setOf(StepMark.Done, StepMark.Skipped, StepMark.Failed)
     val c = MikaTheme.colors
+    var computerStartOpen by rememberSaveable { mutableStateOf(false) }
     PageBackground {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.navigationBars)) {
             TopBar(PhoneSetupCopy.BAR_TITLE, MikaIcons.Back, onClose, stringResource(R.string.back))
             Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+                if (showComputerStart && usbCommand != null) {
+                    Box(Modifier.padding(top = 8.dp, bottom = 12.dp).testTag("setup-computer-start")) {
+                        GroupCard {
+                            ListRow(
+                                MikaIcons.Terminal,
+                                stringResource(R.string.mp_phone_computer_start),
+                                stringResource(R.string.mp_phone_computer_start_summary),
+                                first = true,
+                                onClick = { computerStartOpen = true },
+                            ) { RowChevron() }
+                        }
+                    }
+                }
                 if (view.phase == SetupPhase.Unavailable) {
                     // 这个环境没有能起助手的路:只说明,不列走不通的步骤
                     GroupCard {
@@ -297,7 +315,8 @@ fun PhoneSetupContent(
                         )
                     } else {
                         Text(
-                            PhoneSetupCopy.INTRO, Modifier.padding(top = 4.dp, bottom = 16.dp),
+                            if (showComputerStart) stringResource(R.string.mp_phone_setup_intro) else PhoneSetupCopy.INTRO,
+                            Modifier.padding(top = 4.dp, bottom = 16.dp),
                             fontSize = 14.5.sp, lineHeight = 23.sp, color = c.ink2,
                         )
                     }
@@ -313,7 +332,7 @@ fun PhoneSetupContent(
                                 )
                                 val working = step == SetupStep.Connect && view.phase == SetupPhase.Working
                                 if (working) WorkingLine(scanning)
-                                if (usbCommand != null && (step == view.current || working)) {
+                                if (!showComputerStart && usbCommand != null && (step == view.current || working)) {
                                     if (view.usbFallback) UsbStartCard(view.restart, usbCommand, onCopyUsbCommand)
                                     else if (step == SetupStep.WirelessDebugging) LinkText(PhoneSetupCopy.USB_ASK, "setup-usb-ask", onAskUsb)
                                 }
@@ -353,6 +372,27 @@ fun PhoneSetupContent(
             }
         }
     }
+    if (showComputerStart && usbCommand != null && computerStartOpen) {
+        MikaDialog(
+            onDismissRequest = { computerStartOpen = false },
+            title = { Text(stringResource(R.string.mp_phone_computer_start)) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(stringResource(R.string.mp_phone_computer_start_instructions))
+                    UsbCommandText(usbCommand)
+                    Text(stringResource(R.string.mp_phone_computer_start_followup))
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = onCopyUsbCommand, modifier = Modifier.testTag("setup-usb-copy")) {
+                    Text(stringResource(R.string.mp_phone_computer_start_copy))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { computerStartOpen = false }) { Text(stringResource(R.string.ok_got_it)) }
+            },
+        )
+    }
 }
 
 /**
@@ -366,12 +406,18 @@ private fun UsbStartCard(restart: HelperRestart, command: String, onCopy: () -> 
     Column(Modifier.padding(top = 10.dp).fillMaxWidth().background(c.accentSoft, RoundedCornerShape(12.dp)).padding(12.dp).testTag("setup-usb")) {
         Text(title, fontSize = 14.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = c.ink)
         Text(body, Modifier.padding(top = 2.dp), fontSize = 13.sp, lineHeight = 18.sp, color = c.ink2)
-        Text(
-            command, Modifier.padding(top = 8.dp).fillMaxWidth().background(c.fill, RoundedCornerShape(10.dp)).padding(10.dp).testTag("setup-usb-command"),
-            fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp, color = c.ink,
-        )
+        UsbCommandText(command, Modifier.padding(top = 8.dp))
         PillButton(PhoneSetupCopy.USB_COPY, primary = false, tag = "setup-usb-copy", onClick = onCopy)
     }
+}
+
+@Composable
+private fun UsbCommandText(command: String, modifier: Modifier = Modifier) {
+    val c = MikaTheme.colors
+    Text(
+        command, modifier.fillMaxWidth().background(c.fill, RoundedCornerShape(10.dp)).padding(10.dp).testTag("setup-usb-command"),
+        fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 17.sp, color = c.ink,
+    )
 }
 
 @Composable
