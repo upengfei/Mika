@@ -114,6 +114,14 @@ class TestExecutionService private constructor(
         return TestScheduleReceipt(scheduleId, firstAtMs, intervalMs)
     }
 
+    internal fun restart(
+        source: TestCaseExecutionSnapshot,
+        conversationId: String?,
+        onPrepared: (TestExecutionReceipt) -> Unit,
+    ): TestExecutionReceipt = start(
+        source.contract, conversationId, source.caseId, source.caseVersion, source.mode, onPrepared,
+    )
+
     fun goal(contract: TestTaskContract, caseId: String = contract.id, caseVersion: Int = contract.schemaVersion, executionId: String = UUID.randomUUID().toString(), routeId: String? = null, mode: TestRunMode? = null): String = buildString {
         append(contract.command.testInstruction(mode))
         if (contract.steps.isNotEmpty()) {
@@ -197,13 +205,17 @@ class TestRunRepository(
     fun failureEvidence(runId: String): List<TestFailureEvidence> {
         val timeline = events(runId)
         val results = timeline.filterIsInstance<RunEvent.ToolResult>()
+        val failedActivities = timeline.filterIsInstance<RunEvent.Activity>().filter { it.failed }
         return timeline.mapNotNull { event ->
             when {
+                event is RunEvent.ToolResult && TestReportCopy.failed(event) &&
+                    failedActivities.none { it.step == event.step && it.callId == event.callId } ->
+                    Triple("第 ${event.step} 步", TestReportCopy.toolDetail(event), event.screenshotId)
                 event is RunEvent.Activity && event.failed -> Triple(
-                    "第 ${event.step} 步", event.label,
+                    "第 ${event.step} 步", TestReportCopy.failure(event.effect) ?: TestReportCopy.action(event.label),
                     results.firstOrNull { it.step == event.step && it.screenshotId != null }?.screenshotId,
                 )
-                event is RunEvent.Replay && !event.matched -> Triple("回放第 ${event.step} 步", event.detail, event.screenshotId)
+                event is RunEvent.Replay && !event.matched -> Triple("回放第 ${event.step} 步", TestReportCopy.replayDetail(event), event.screenshotId)
                 event is RunEvent.Verifier && event.verdict != "pass" -> Triple("断言核查", verificationReason(event), verificationScreenshot(event))
                 else -> null
             }
@@ -280,7 +292,7 @@ class TestRunRepository(
             y = margin
         }
         fun line(text: String, style: Paint = paint) {
-            val canvas = page?.canvas ?: return
+            if (page == null) return
             val value = text.ifBlank { " " }
             var offset = 0
             while (offset < value.length) {
@@ -294,7 +306,7 @@ class TestRunRepository(
         fun screenshot(id: Int) {
             val file = File(directory, "screens/%04d.jpg".format(id))
             val bitmap = if (file.isFile) BitmapFactory.decodeFile(file.path) else null
-            if (bitmap == null) { line("Screenshot unavailable: $id"); return }
+            if (bitmap == null) { line("截图无法读取"); return }
             val maxWidth = pageWidth - margin.toInt() * 2
             val maxHeight = 260
             val scale = minOf(maxWidth.toFloat() / bitmap.width, maxHeight.toFloat() / bitmap.height, 1f)
@@ -307,41 +319,30 @@ class TestRunRepository(
         }
         try {
             nextPage()
-            line("Test run ${summary.id}", heading)
-            line("Result: ${testRunResult(summary)} · Model: ${summary.model} · Steps: ${summary.steps}")
-            line("Command: ${summary.goal}")
+            line("测试运行报告", heading)
+            line("运行编号 ${summary.id}")
+            line("结果 ${TestReportCopy.result(summary)} · 模型 ${summary.model} · 步数 ${summary.steps}")
+            line("测试任务", heading)
+            TestExportRedactor.text(displayTestGoal(summary.goal)).lineSequence().forEach { line(it) }
             environment(summary)?.let { env ->
                 line("目标 App：${env.appPackage ?: "未知"} · ${env.appVersion ?: "版本未记录"}")
                 line("设备：${env.device}")
                 line("工作台：${env.workbenchBuild}")
             } ?: line("测试环境未记录")
-            line("Assertions: ${summary.criteria.joinToString("; ")}")
+            line("验收条件", heading)
+            summary.criteria.forEach { line(TestExportRedactor.text(displayTestText(it))) }
             line("执行与后台成本", heading)
             MpRunCosts.report(timeline).forEach { line(it) }
-            timeline.forEach { event ->
-                when (event) {
-                    is RunEvent.Activity -> {
-                        line("${event.atMs} · ${event.label}${event.target?.let { " · $it" }.orEmpty()}${if (event.failed) " · FAILED" else ""}")
-                        if (event.failed) {
-                            val id = timeline.filterIsInstance<RunEvent.ToolResult>().firstOrNull { it.step == event.step && it.screenshotId != null }?.screenshotId
-                            if (id == null) line("Screenshot unavailable for failed step ${event.step}") else screenshot(id)
-                        }
-                    }
-                    is RunEvent.ToolResult -> if (event.changed == false) {
-                        line("${event.atMs} · ${event.tool} · ${event.resultJson} · FAILED")
-                        event.screenshotId?.let(::screenshot) ?: line("Screenshot unavailable for failed step ${event.step}")
-                    }
-                    is RunEvent.TaskEnded -> line("${event.atMs} · ${event.outcome}: ${event.answerOrReason.orEmpty()}")
-                    is RunEvent.Replay -> {
-                        line("${event.atMs} · 回放 ${event.step}/${event.total}: ${event.detail}")
-                        if (!event.matched) event.screenshotId?.let(::screenshot) ?: line("该步骤截图不可用")
-                    }
-                    is RunEvent.Verifier -> {
-                        line("断言核查：${event.verdict} · ${event.detailJson}")
-                        if (event.verdict != "pass") verificationScreenshot(event)?.let(::screenshot)
-                    }
-                    else -> Unit
+            line("执行过程", heading)
+            reportTimeline(timeline).forEach { row ->
+                TestExportRedactor.text(displayTestText("${row.title} · ${row.detail}")).lineSequence().forEach { line(it) }
+                if (row.failure) {
+                    row.screenshotId?.let(::screenshot) ?: line("该步骤截图不可用")
                 }
+            }
+            summary.answerOrReason?.takeIf { it.isNotBlank() && !TestReportCopy.isChinese(it) }?.let { original ->
+                line("运行原文", heading)
+                TestExportRedactor.text(displayTestText(original)).lineSequence().forEach { line(it) }
             }
             page?.let(document::finishPage)
             page = null
@@ -375,46 +376,56 @@ class TestRunRepository(
     private fun readEvents(directory: File): List<RunEvent> = File(directory, "events.jsonl").takeIf { it.isFile }
         ?.readLines()?.filter(String::isNotBlank)?.mapNotNull { runCatching { RunEvent.decode(it) }.getOrNull() }.orEmpty()
 
-    private fun renderHtml(summary: RunSummary, events: List<RunEvent>, directory: File): String {
-        val rows = events.joinToString("\n") { event ->
-            val detail = when (event) {
-                is RunEvent.Activity -> "${event.label}${event.target?.let { " · $it" }.orEmpty()}${if (event.failed) " · FAILED" else ""}"
-                is RunEvent.Replay -> "Replay ${event.step}/${event.total}: ${event.detail}"
-                is RunEvent.ModelReply -> "Model ${event.model.orEmpty()} · step ${event.step} · tokens ${event.inputTokens ?: "?"}/${event.outputTokens ?: "?"}"
-                is RunEvent.ToolResult -> "${event.tool}: ${event.resultJson}"
-                is RunEvent.TaskEnded -> "${event.outcome}: ${event.answerOrReason.orEmpty()}"
-                is RunEvent.Criteria -> "Assertions: ${event.criteria.joinToString("; ")}"
-                is RunEvent.Verifier -> "断言核查：${event.verdict} · ${event.detailJson}"
-                is RunEvent.State -> "${event.name} · ${event.detail}"
-                else -> event::class.simpleName.orEmpty()
-            }
-            val failure = event is RunEvent.Activity && event.failed || event is RunEvent.ToolResult && event.changed == false ||
-                event is RunEvent.Replay && !event.matched || event is RunEvent.Verifier && event.verdict != "pass"
-            val screenshotId = when (event) {
-                is RunEvent.ToolResult -> event.screenshotId
-                is RunEvent.Activity -> events.filterIsInstance<RunEvent.ToolResult>().firstOrNull { it.step == event.step && it.screenshotId != null }?.screenshotId
-                is RunEvent.Replay -> event.screenshotId
-                is RunEvent.Verifier -> verificationScreenshot(event)
+    private data class ReportRow(val atMs: Long, val title: String, val detail: String, val failure: Boolean = false, val screenshotId: Int? = null)
+
+    private fun reportTimeline(events: List<RunEvent>): List<ReportRow> {
+        val results = events.filterIsInstance<RunEvent.ToolResult>().filter { it.screenshotId != null }.groupBy { it.step }
+        return events.mapNotNull { event ->
+            when (event) {
+                is RunEvent.Activity -> ReportRow(event.atMs, "步骤记录",
+                    listOfNotNull(TestReportCopy.action(event.label), event.target, TestReportCopy.failure(event.effect)).joinToString(" · "),
+                    event.failed, results[event.step]?.firstOrNull()?.screenshotId)
+                is RunEvent.ToolResult -> ReportRow(event.atMs, "操作结果", TestReportCopy.toolDetail(event), TestReportCopy.failed(event), event.screenshotId)
+                is RunEvent.Replay -> ReportRow(event.atMs, "回放", TestReportCopy.replayDetail(event), !event.matched, event.screenshotId)
+                is RunEvent.ModelReply -> ReportRow(event.atMs, "模型调用",
+                    "第 ${event.step} 步 · ${event.model.orEmpty()} · 输入/输出用量 ${event.inputTokens ?: "未知"}/${event.outputTokens ?: "未知"}")
+                is RunEvent.TaskEnded -> {
+                    val result = TestReportCopy.status(event.outcome)
+                    val detail = event.answerOrReason.takeIf { it.isNotBlank() && TestReportCopy.isChinese(it) }
+                    ReportRow(event.atMs, "运行结论", listOfNotNull(result, detail).joinToString(" · "))
+                }
+                is RunEvent.Criteria -> ReportRow(event.atMs, "验收条件", event.criteria.joinToString(" · "))
+                is RunEvent.Verifier -> ReportRow(event.atMs, "断言核查",
+                    "${TestReportCopy.status(event.verdict)} · ${verificationReason(event)}", event.verdict != "pass", verificationScreenshot(event))
                 else -> null
             }
-            val evidence = if (!failure) "" else {
+        }
+    }
+
+    private fun renderHtml(summary: RunSummary, events: List<RunEvent>, directory: File): String {
+        val dateFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.SIMPLIFIED_CHINESE)
+        val rows = reportTimeline(events).joinToString("\n") { row ->
+            val screenshotId = row.screenshotId
+            val evidence = if (!row.failure) "" else {
                 val screenshot = screenshotId?.let { File(directory, "screens/%04d.jpg".format(it)) }
                 if (screenshot?.isFile == true) {
                     val id = requireNotNull(screenshotId)
                     val base64 = Base64.getEncoder().encodeToString(screenshot.readBytes())
-                    "<a href=\"screens/%04d.jpg\"><img alt=\"Failure screenshot\" src=\"data:image/jpeg;base64,%s\"></a>".format(id, base64)
-                } else "Screenshot unavailable in run evidence"
+                    "<a href=\"screens/%04d.jpg\"><img alt=\"失败截图\" src=\"data:image/jpeg;base64,%s\"></a>".format(id, base64)
+                } else "该步骤截图不可用"
             }
-            "<tr class=\"${if (failure) "failure" else ""}\"><td>${event.atMs}</td><td>${event::class.simpleName.orEmpty()}</td><td>${TestExportRedactor.text(detail).html()}</td><td>$evidence</td></tr>"
+            "<tr class=\"${if (row.failure) "failure" else ""}\"><td>${dateFormat.format(java.util.Date(row.atMs))}</td><td>${row.title}</td><td>${TestExportRedactor.text(displayTestText(row.detail)).html()}</td><td>$evidence</td></tr>"
         }
-        val verdict = testRunResult(summary)
-        return """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Test run ${summary.id}</title>
+        val original = summary.answerOrReason?.takeIf { it.isNotBlank() && !TestReportCopy.isChinese(it) }?.let {
+            "<details><summary>运行原文</summary><pre>${TestExportRedactor.text(displayTestText(it)).html()}</pre></details>"
+        }.orEmpty()
+        return """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>测试运行报告</title>
 <style>body{font:14px system-ui,sans-serif;margin:24px;color:#202124}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:8px;border-bottom:1px solid #ddd;vertical-align:top}.failure{background:#fff0ee}img{max-width:480px}</style>
-<h1>Test run ${summary.id.html()}</h1><p>Result: ${TestExportRedactor.text(verdict).html()} · Model: ${TestExportRedactor.text(summary.model).html()} · Steps: ${summary.steps}</p>
+<h1>测试运行报告</h1><p>运行编号 ${summary.id.html()} · 结果 ${TestReportCopy.result(summary)} · 模型 ${TestExportRedactor.text(summary.model).html()} · 步数 ${summary.steps}</p>
 <h2>测试环境</h2><ul>${environment(summary)?.let { env -> listOfNotNull(env.appPackage, env.appVersion, env.device, env.workbenchBuild).joinToString("") { "<li>${it.html()}</li>" } } ?: "<li>版本或设备未记录</li>"}</ul>
-<h2>Command</h2><pre>${TestExportRedactor.text(summary.goal).html()}</pre><h2>Assertions</h2><ul>${summary.criteria.joinToString("") { "<li>${TestExportRedactor.text(it).html()}</li>" }}</ul>
+<h2>测试任务</h2><pre>${TestExportRedactor.text(displayTestGoal(summary.goal)).html()}</pre><h2>验收条件</h2><ul>${summary.criteria.joinToString("") { "<li>${TestExportRedactor.text(displayTestText(it)).html()}</li>" }}</ul>
 <h2>执行与后台成本</h2><ul>${MpRunCosts.report(events).joinToString("") { "<li>${it.html()}</li>" }}</ul>
-<h2>Timeline</h2><table><thead><tr><th>Time</th><th>Event</th><th>Details</th><th>Evidence</th></tr></thead><tbody>$rows</tbody></table></html>"""
+<h2>执行过程</h2><table><thead><tr><th>时间</th><th>事件</th><th>详情</th><th>证据</th></tr></thead><tbody>$rows</tbody></table>$original</html>"""
     }
 
     private fun String.html(): String = replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
@@ -435,6 +446,34 @@ private data class ReportArchiveManifest(val runId: String, val identity: TestRu
 
 @Serializable
 data class TestRunIdentity(val caseId: String, val caseVersion: Int?, val executionId: String?, val mode: TestRunMode? = null)
+
+internal fun TestRunIdentity.matches(snapshot: TestCaseExecutionSnapshot): Boolean =
+    executionId == snapshot.executionId && caseId == snapshot.caseId && caseVersion == snapshot.caseVersion && mode == snapshot.mode
+
+private val TEST_GOAL_FIELDS = Regex("^Test (?:task id|case id|case version|execution id|route id|run mode|exploration target):.*$")
+private val INLINE_LOGIN = Regex("""[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/[^\s\p{IsHan}，。；]+""")
+private val LAUNCH_STEP = Regex("""^(\d+\. )phone_launch_app ([A-Za-z0-9_.]+)$""")
+
+internal fun displayTestText(text: String): String = INLINE_LOGIN.replace(text, "已隐藏的登录凭据")
+
+internal fun displayTestGoal(goal: String): String {
+    val identity = parseTestRunIdentity(goal) ?: return goal
+    return goal.lineSequence().mapNotNull { line ->
+        when {
+            line.startsWith("Test exploration target: ") -> "目标应用：${line.substringAfter(": ")}"
+            line.startsWith("Test run mode: ") -> when (identity.mode) {
+                TestRunMode.Exploration -> "执行方式：AI 探索"
+                TestRunMode.Regression -> "执行方式：固定回归"
+                null -> null
+            }
+            TEST_GOAL_FIELDS.matches(line) -> null
+            line == "Required steps:" -> "执行步骤"
+            line == "Assertions to verify:" -> "验收条件"
+            line.startsWith("- verify: ") -> "• ${line.removePrefix("- verify: ")}"
+            else -> LAUNCH_STEP.replace(line, "$1打开应用 $2")
+        }
+    }.joinToString("\n").trim().let(::displayTestText)
+}
 
 internal fun parseTestRunIdentity(goal: String): TestRunIdentity? {
     val caseId = Regex("(?m)^Test case id: ([a-z0-9-]+)$").find(goal)?.groupValues?.get(1)

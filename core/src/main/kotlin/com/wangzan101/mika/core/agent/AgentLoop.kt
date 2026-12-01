@@ -782,6 +782,10 @@ class AgentLoop(
                     }
                     // 应用权限拒绝已经由执行入口作为工具结果交给模型:不结束任务,让模型换路线或向用户说明
                     if (AppAccessDenied.isAppAccessCode(action.code)) {
+                        if (action.code == AppAccessDenied.TEST_TARGET_TIMEOUT || action.code == "app_access_test_scope") {
+                            val packageName = (action.content["package"] as? JsonPrimitive)?.contentOrNull
+                            throw AppAccessDenied(action.code, packageName)
+                        }
                         track.after(tools.verb(first.name), ok = false, guard = false, changed = null, recovery = false, app = null)
                         continue
                     }
@@ -799,6 +803,16 @@ class AgentLoop(
             if (verb == Verb.HandToUser && (args["reason"] as? JsonPrimitive)?.contentOrNull == PAYMENT) paymentHandedOver = true
             val isError = (exec.content["ok"] as? JsonPrimitive)?.booleanOrNull == false
             noteResultEvents(verb, exec.content)
+            if (explorationTarget != null && verb == Verb.LaunchApp && isError) {
+                val error = (exec.content["error"] as? JsonPrimitive)?.contentOrNull
+                val reason = when (error) {
+                    "app_in_use_by_user" -> "目标应用正在主屏使用。请回到 Shike 后重新运行测试。"
+                    "app_not_in_front" -> "目标应用没有出现在测试虚拟屏。请回到 Shike 后重新运行测试。"
+                    "app_not_found" -> "找不到目标应用。请确认已安装用例指定的应用。"
+                    else -> null
+                }
+                if (reason != null) return TaskState.Failed(reason, FailKind.Environment)
+            }
             exec.place?.let { place = it }
             track.after(tools.verb(first.name), !isError, ran.verdicts.isNotEmpty() || advice != null, exec.changed, false, exec.place?.name)
             val picture = ran.picture

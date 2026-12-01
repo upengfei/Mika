@@ -484,6 +484,9 @@ class TaskService : Service() {
                     "app_blocked" -> tr(R.string.task_app_blocked, e.packageName ?: tr(R.string.task_app_this_app))
                     "app_access_unavailable" -> tr(R.string.task_app_access_unavailable)
                     "app_access_protected" -> tr(R.string.task_app_protected)
+                    "app_access_test_scope" -> e.packageName?.let { tr(R.string.task_test_target_changed, it) }
+                        ?: tr(R.string.task_app_unverified)
+                    com.wangzan101.mika.core.access.AppAccessDenied.TEST_TARGET_TIMEOUT -> tr(R.string.task_test_target_timeout)
                     else -> tr(R.string.task_app_unverified)
                 }
                 TaskState.Failed(reason, FailKind.Environment)
@@ -777,7 +780,7 @@ class TaskService : Service() {
     /** 忙着却还没有任务对象时(收尾被打断等)也得马上进前台。 */
     private fun preparingNotification(): Notification = Notification.Builder(this, CHANNEL_PROGRESS)
         .setSmallIcon(R.drawable.ic_notification)
-        .setContentTitle("Mika")
+        .setContentTitle(getString(R.string.app_name))
         .setContentText(PREPARING)
         .setOngoing(true)
         .setOnlyAlertOnce(true)
@@ -999,7 +1002,7 @@ class TaskService : Service() {
                     .apply { if (scheduled) applyScheduledQuietHours(context) }
                     .build())
                 is Delivery.Notice -> nm.notify(nextResultId(), Notification.Builder(context, CHANNEL_RESULT)
-                    .setSmallIcon(R.drawable.ic_notification).setContentTitle("Mika")
+                    .setSmallIcon(R.drawable.ic_notification).setContentTitle(context.getString(R.string.app_name))
                     .setContentText(delivery.text).setContentIntent(openApp(context, delivery.threadId)).setAutoCancel(true)
                     .apply { if (scheduled) applyScheduledQuietHours(context) }
                     .build())
@@ -1233,7 +1236,7 @@ class TaskService : Service() {
 
         /** 通知的标题和正文;[appLabel] 把包名换成 App 名。 */
         internal fun describe(state: TaskState, appLabel: (String) -> String = { it }): Pair<String, String> = when (state) {
-            TaskState.Idle -> "Mika" to ""
+            TaskState.Idle -> tr(R.string.app_name) to ""
             is TaskState.Running -> tr(R.string.task_running) to (state.progress?.let(StatusCopy::progress) ?: when {
                 state.step == 0 -> state.note
                 else -> tr(R.string.task_step_note, state.step, state.note).trimEnd(':', ' ')

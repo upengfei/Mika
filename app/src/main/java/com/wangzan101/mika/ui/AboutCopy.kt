@@ -58,7 +58,11 @@ object AboutCopy {
     val DIAGNOSTICS_LOADING: String get() = tr(R.string.diagnostics_loading)
 
     val REPO: String get() = tr(R.string.about_repo)
-    val REPO_SUB: String get() = tr(R.string.about_repo_sub, MikaLinks.REPO_LABEL)
+    val REPO_URL: String get() = if (BuildConfig.BUILD_TYPE == "workspace") {
+        BuildConfig.UPDATE_RELEASE_REPOSITORY.ifBlank { "https://github.com/upengfei/Mika" }
+    } else MikaLinks.REPO
+    val REPO_SUB: String get() = if (BuildConfig.BUILD_TYPE == "workspace") REPO_URL.removePrefix("https://")
+        else tr(R.string.about_repo_sub, MikaLinks.REPO_LABEL)
     val GUIDE: String get() = tr(R.string.about_guide)
     val GUIDE_SUB: String get() = tr(R.string.about_guide_sub)
 

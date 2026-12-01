@@ -22,6 +22,7 @@ sealed interface RunProgress {
      * 只是在等别的任务,不要用户做什么:界面上照样算在干活,不算「要你处理」。
      */
     data class WaitingForApp(val app: String) : RunProgress
+    data class WaitingForTarget(val seconds: Int, val retry: Boolean) : RunProgress
 }
 
 sealed interface TaskState {

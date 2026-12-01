@@ -409,6 +409,7 @@ class CapsuleModel(private val reasonLabel: (String) -> String? = { null }) {
             is RunProgress.Batch -> trPlural(R.plurals.capsule_batch, p.steps)
             is RunProgress.Task -> p.display
             is RunProgress.WaitingForApp -> tr(R.string.progress_waiting_app, p.app)
+            is RunProgress.WaitingForTarget -> com.wangzan101.mika.ui.StatusCopy.progress(p)
         }
 
         /** 模型写的字压成一行。 */

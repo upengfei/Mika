@@ -40,6 +40,7 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
                 "Reconsider the plan: if another app, screen, share target or web route can still achieve the user's goal, continue there. " +
                 "If this app is required, stop and tell the user plainly that this app is disabled in Settings > Application access and can be allowed there; do not repeat this error or show its code."
         "app_access_test_scope" -> "操作超出指定测试 App，或当前页面无法归属到指定 App。"
+        TEST_TARGET_TIMEOUT -> "等待目标测试 App 超时，已重新核查一次。"
         "app_access_protected" ->
             "This is an authorization or screen-sharing interface that only the user may operate. Stop and ask the user to handle this step. Do not tap or type here."
         "app_access_unavailable" ->
@@ -49,6 +50,8 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
     },
 ) {
     companion object {
+        const val TEST_TARGET_TIMEOUT = "app_access_test_target_timeout"
+
         /** 应用访问拒绝不是普通操作失败:要交给模型,不能当成任务异常。 */
         fun isAppAccessCode(code: String): Boolean = code == "app_blocked" || code.startsWith("app_access_")
     }

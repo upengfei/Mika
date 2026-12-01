@@ -3,16 +3,19 @@ package com.wangzan101.mika.core.uistate
 import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.access.AppAccessPolicy
 import com.wangzan101.mika.core.access.AppAccessState
+import com.wangzan101.mika.core.agent.RunProgress
 import com.wangzan101.mika.core.tool.FakeScreen
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class AppAccessScreenPortTest {
     @Test fun emptyBlocklistAllowsUnknownPackageWithoutProbe() = runTest {
         assertNull(AppAccessState().denial(null))
@@ -88,6 +91,61 @@ class AppAccessScreenPortTest {
         assertEquals(1, reads)
         state = AppAccessState(revision = 2)
         assertArrayEquals(byteArrayOf(1), screen.screenshotPng())
+    }
+
+    @Test fun testTargetReturnsDuringSecondRoundWithoutRepeatingTap() = runTest {
+        var taps = 0
+        val progress = mutableListOf<RunProgress.WaitingForTarget?>()
+        val inner = object : ScreenPort by FakeScreen() {
+            override suspend fun tapXY(x: Int, y: Int): ActionResult {
+                taps++
+                return ActionResult.Ok()
+            }
+        }
+        val screen = AppAccessScreenPort(inner, AppAccessPolicy.ALLOW,
+            packages = { if (taps == 0 || testScheduler.currentTime >= 16_000) listOf("target") else listOf(null) },
+            onlyPackage = "target", clock = { testScheduler.currentTime }, onTargetWait = { progress.add(it) })
+
+        assertTrue(screen.tapXY(1, 1) is ActionResult.Ok)
+        assertEquals(1, taps)
+        assertEquals(16_000L, testScheduler.currentTime)
+        assertEquals(RunProgress.WaitingForTarget(15, retry = false), progress.first())
+        assertTrue(RunProgress.WaitingForTarget(15, retry = true) in progress)
+        assertNull(progress.last())
+    }
+
+    @Test fun testTargetTimesOutAfterExactlyOneRetry() = runTest {
+        val progress = mutableListOf<RunProgress.WaitingForTarget?>()
+        val screen = AppAccessScreenPort(FakeScreen(), AppAccessPolicy.ALLOW,
+            packages = { emptyList() }, onlyPackage = "target", clock = { testScheduler.currentTime },
+            onTargetWait = { progress.add(it) })
+
+        denied(AppAccessDenied.TEST_TARGET_TIMEOUT) { screen.checkAppAccess() }
+        assertEquals(30_000L, testScheduler.currentTime)
+        assertEquals(listOf(false, true), progress.filterNotNull().filter { it.seconds == 15 }.map { it.retry })
+        assertNull(progress.last())
+    }
+
+    @Test fun testTargetRejectsAnotherPackageWithoutWaiting() = runTest {
+        val screen = AppAccessScreenPort(FakeScreen(), AppAccessPolicy.ALLOW,
+            packages = { listOf(null, "other") }, onlyPackage = "target",
+            onTargetWait = { error("must not wait after identifying another app") })
+
+        denied("app_access_test_scope") { screen.checkAppAccess() }
+    }
+
+    @Test fun testTargetResumesInFirstRoundUsingANewSnapshot() = runTest {
+        val progress = mutableListOf<RunProgress.WaitingForTarget?>()
+        val inner = object : ScreenPort by FakeScreen() {
+            override suspend fun peek() = if (testScheduler.currentTime < 500) withWindows(null) else withWindows("target")
+        }
+        val screen = AppAccessScreenPort(inner, AppAccessPolicy.ALLOW,
+            packages = { listOf("target") }, onlyPackage = "target", clock = { testScheduler.currentTime },
+            onTargetWait = { progress.add(it) })
+
+        assertEquals("target", screen.peek().packageName)
+        assertEquals(500L, testScheduler.currentTime)
+        assertEquals(listOf(RunProgress.WaitingForTarget(15, false), null), progress)
     }
 
     @Test fun readThatCrossesIntoBlockedAppDoesNotReturnContent() = runTest {

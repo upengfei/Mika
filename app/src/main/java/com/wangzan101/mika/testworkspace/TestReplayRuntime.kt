@@ -63,7 +63,7 @@ object TestReplayRuntime {
         val identity = parseTestRunIdentity(goal) ?: return null
         if (identity.mode == null) return null
         val snapshot = identity.executionId?.let(TestCaseRepository.shared(context)::execution) ?: return null
-        if (snapshot.mode != identity.mode || snapshot.caseId != identity.caseId || snapshot.caseVersion != identity.caseVersion) return null
+        if (!identity.matches(snapshot)) return null
         return snapshot.contract.targetApp
     }
 

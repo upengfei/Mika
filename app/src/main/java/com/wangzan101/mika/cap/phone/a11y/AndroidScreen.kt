@@ -130,6 +130,7 @@ class AndroidScreen(
      */
     private val awaitApp: suspend (packageName: String, user: Int?, timeoutMs: Long, free: suspend () -> Boolean) -> AppWait =
         { _, _, _, _ -> AppWait.Unsupported },
+    private val testLaunchTarget: String? = null,
 ) : ScreenPort {
     /** 屏还没建时为 -1;只在确认屏已建好之后用。 */
     private val displayId get() = display.current?.displayId ?: -1
@@ -1184,6 +1185,7 @@ class AndroidScreen(
         // 画面新鲜度从这次启动开始算:之后的截图、认字只认这之后到的帧(见 FrameFreshness)
         val startedAt = System.nanoTime()
         beforeOpen(packageName, user)
+        val launchWatch = if (packageName == testLaunchTarget && user == null) armSpillWatch() else null
         fun launch() = when {
             user != null -> shell.startAppInUser(id, packageName, user, cold)
             cold -> shell.restartApp(id, packageName)
@@ -1206,8 +1208,12 @@ class AndroidScreen(
         }
         // 同一个 App 只是回到已有静态页时可能不会来新帧,旧帧仍就是当前画面;冷启动、另一份用户或换 App 必须等新帧。
         val needsNewFrame = cold || user != null || before != packageName
-        awaitOpened(packageName, before, hint = if (code == ShellService.START_OK_COLD_IGNORED) HINT_COLD_IGNORED else null, user = user,
-            launchedAt = if (needsNewFrame) startedAt else 0L)
+        try {
+            awaitOpened(packageName, before, hint = if (code == ShellService.START_OK_COLD_IGNORED) HINT_COLD_IGNORED else null, user = user,
+                launchedAt = if (needsNewFrame) startedAt else 0L, launchWatch = launchWatch)
+        } finally {
+            if (launchWatch != null && watch === launchWatch) watch = null
+        }
     }
 
     /**
@@ -1259,6 +1265,7 @@ class AndroidScreen(
      */
     private suspend fun awaitOpened(
         packageName: String, before: String?, hint: String?, sharing: Boolean = false, user: Int? = null, launchedAt: Long = 0L,
+        launchWatch: Watch? = null,
     ): ActionResult {
         val beforeTree = treeHash()
         targetPackage = packageName
@@ -1278,7 +1285,10 @@ class AndroidScreen(
         fun picker(): String? = if (sharing) systemPickerOf(packageName, before) else null
         val deadline = SystemClock.uptimeMillis() + LAUNCH_WAIT_MS
         // 系统先问打开哪一个时 App 不会自己到前台:看到选择框就不再干等
-        while (!launched() && chooserOf(packageName, before) == null && picker() == null && SystemClock.uptimeMillis() < deadline) delay(POLL_MS)
+        while (!launched() && chooserOf(packageName, before) == null && picker() == null && SystemClock.uptimeMillis() < deadline) {
+            if (launchWatch != null && takeSpill(launchWatch, onlyPackage = packageName)?.opened?.pulledBack == true) break
+            delay(POLL_MS)
+        }
         waitStable(SETTLE_CAP_MS)
         val onTop = launched()
         val task = if (onTop) shell.topTaskId(displayId) else -1
@@ -1788,7 +1798,7 @@ class AndroidScreen(
      * 动作之后:问内置助手这次动作开始后主屏冒出来的任务,按 [MainScreenSpill] 判;开到主屏上的挪回 Mika 的屏,
      * 开在用户正用着的 App 里的只报不动。没有为 null。
      */
-    private suspend fun takeSpill(w: Watch?): Spill? {
+    private suspend fun takeSpill(w: Watch?, onlyPackage: String? = null): Spill? {
         if (w == null || handedOver()) return null
         val b = runCatching { shell.mainArrivals(maxOf(w.since, consumed + 1)) }.getOrNull() ?: return null
         val arrivals = parseArrivals(b)
@@ -1797,6 +1807,7 @@ class AndroidScreen(
         for (v in MainScreenSpill.decide(arrivals, w.since, SPILL_WINDOW_MS, w.topBefore, notSpills, userTaps.toList(), homeApps)) {
             val a = v.arrival
             val pkg = a.packageName ?: continue
+            if (onlyPackage != null && (pkg != onlyPackage || a.userId != myUser)) continue
             // 开到用户主屏上的不在应用访问边界看的那块屏上:被禁用的不挪、不读
             appAccess.current().denial(pkg)?.let { throw it }
             last = when (v) {

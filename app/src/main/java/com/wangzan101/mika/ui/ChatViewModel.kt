@@ -1106,6 +1106,22 @@ class ChatViewModel(
         return sent
     }
 
+    internal fun restartTest(check: Prerequisites.Check, prepare: (String) -> String) {
+        if (teaching()) {
+            onTeachingBlocked()
+            return
+        }
+        refreshParallel()
+        val ui = _ui.value
+        if (ui.importing || ui.composer != ComposerMode.Idle) return
+        if (!check.canStartTask) {
+            _ui.update { it.copy(blocked = check.blockers) }
+            return
+        }
+        val conversationId = ui.conversationId ?: store.newConversation()
+        begin(prepare(conversationId), conversationId, clearDraftAttachments = false)
+    }
+
     private fun sendQuoted(words: String, ui: ChatUi, check: Prerequisites.Check): Boolean {
         // 附件可跟新任务或明确排队的下一件走;先复制进工作区,再把路径随原话一起持久化。
         val queuedAttachments = ui.composer != ComposerMode.Idle && ui.followUpMode == FollowUpMode.Queue

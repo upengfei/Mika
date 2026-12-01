@@ -695,6 +695,8 @@ class TaskRun(
                 KnowledgeStore(KnowledgeStore.loadBundled(), userNotes, learnedNotes) to GuideCatalog.loadBundled()
             }
             val appAccess = (service.application as MikaApp).appAccess
+            val authorizedTestTarget = if (BuildConfig.BUILD_TYPE == "workspace")
+                withContext(Dispatchers.IO) { TestReplayRuntime.authorizedTarget(service, goal) } else null
             // 应用访问边界:工具和预览画面共用一份(下面接手机端口时建),窗口没变时核对结果直接沿用,预览不必每一帧都问窗口
             var accessGuard: com.wangzan101.mika.core.uistate.AppAccessScreenPort? = null
             var smsPrivacy: com.wangzan101.mika.core.cap.phone.sms.SmsPrivateScreen? = null
@@ -702,7 +704,7 @@ class TaskRun(
                 if (smsPrivacy?.imagesPrivate == true) return false
                 val guard = accessGuard ?: return false
                 return try {
-                    guard.checkAppAccess()
+                    guard.checkAppAccessNow()
                     true
                 } catch (e: CancellationException) { throw e }
                 catch (_: com.wangzan101.mika.core.access.AppAccessDenied) { false }
@@ -800,6 +802,7 @@ class TaskRun(
                     beforeOpen = muter::beforeOpen,
                     notOpened = muter::notOpened,
                     appAccess = appAccess,
+                    testLaunchTarget = authorizedTestTarget,
                 )
                 val side0 = PhoneSide(shell, a11y, screen, agentDisplay, muter)
                 phone = side0
@@ -814,14 +817,24 @@ class TaskRun(
                         withContext(Dispatchers.IO) { runCatching { AppCopyReader.read(s, launchableApps(service.packageManager, service.packageName)) }.getOrNull() }
                     }.orEmpty()
                 }) { connectPhone() }
-            val authorizedTestTarget = if (BuildConfig.BUILD_TYPE == "workspace")
-                withContext(Dispatchers.IO) { TestReplayRuntime.authorizedTarget(service, goal) } else null
+            var beforeTargetWait: TaskState.Running? = null
             val accessedPhone = com.wangzan101.mika.core.uistate.AppAccessScreenPort(
                 phoneScreen, appAccess,
                 packages = { phone?.screen?.accessPackages().orEmpty() },
                 protectedUi = { appAccess.sensitiveUi }, ownPackage = service.packageName,
                 windowToken = { ScreenAccessibility.windowGeneration() },
                 onlyPackage = authorizedTestTarget,
+                onTargetWait = { progress ->
+                    val current = _state.value as? TaskState.Running
+                    if (progress != null && current != null) {
+                        if (current.progress !is RunProgress.WaitingForTarget) beforeTargetWait = current
+                        publish(current.copy(progress = progress))
+                    } else if (progress == null) {
+                        val before = beforeTargetWait
+                        beforeTargetWait = null
+                        if (before != null && current?.progress is RunProgress.WaitingForTarget) publish(before)
+                    }
+                },
             ).also { accessGuard = it }
             val privatePhone = com.wangzan101.mika.core.cap.phone.sms.SmsPrivateScreen(accessedPhone).also { smsPrivacy = it }
             afterTask = phoneScreen.afterTask
@@ -1076,9 +1089,13 @@ class TaskRun(
             val chainProviderIds = listOf(chainStore.mainProviderId()) + fallbackProviderIds
             val optimization = if (BuildConfig.BUILD_TYPE == "workspace") TestReplayRuntime.fastPolicy(service, goal, tools, sink, model, vision)
                 .also { fastReplay = it } else RunExtensions.None
+            val identityPrompt = SystemPrompt.identity()
+            val reportPrompt = if (BuildConfig.BUILD_TYPE == "workspace" && parseTestRunIdentity(goal) != null) {
+                identityPrompt + "\n\n测试执行的进度、验收标准、失败原因和最终运行报告一律使用简体中文。引用应用名称、控件原文和错误编号时保留原文。"
+            } else identityPrompt
             val agent = AgentLoop(
                 model, tools,
-                SystemPrompt.identity(),
+                reportPrompt,
                 // 助手断开、被挪走只在这一步用的是手机时才查
                 gate = { w ->
                     if (phoneScreen.acquired && dispatcher?.surface != WEB) phone?.screen?.let { awaitUserPick(it, taskGate, w) }

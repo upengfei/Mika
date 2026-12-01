@@ -140,6 +140,10 @@ import com.wangzan101.mika.testworkspace.TestCaseSuggestions
 import com.wangzan101.mika.testworkspace.TestExecutionService
 import com.wangzan101.mika.testworkspace.TestRunRepository
 import com.wangzan101.mika.testworkspace.TestRouteBindingStore
+import com.wangzan101.mika.testworkspace.TestRunEnvironment
+import com.wangzan101.mika.testworkspace.displayTestGoal
+import com.wangzan101.mika.testworkspace.matches
+import com.wangzan101.mika.testworkspace.parseTestRunIdentity
 import com.wangzan101.mika.task.SteerNote
 import com.wangzan101.mika.task.SteerState
 import com.wangzan101.mika.task.TaskService
@@ -446,8 +450,42 @@ fun ChatScreen(
                         highlightKey = highlightKey,
                         tokens = ConversationTokens.turn(metrics, includeSideCalls = cost != null), cost = cost,
                         recover = { resume ->
-                            val label = if (resume) R.string.chat_resume_request else R.string.chat_restart_request
-                            vm.send(context.getString(label, ex.goal), check)
+                            val identity = if (BuildConfig.BUILD_TYPE == "workspace") parseTestRunIdentity(ex.goal) else null
+                            if (identity == null) {
+                                val label = if (resume) R.string.chat_resume_request else R.string.chat_restart_request
+                                vm.send(context.getString(label, ex.goal), check)
+                            } else {
+                                runCatching {
+                                    vm.restartTest(check) { conversationId ->
+                                        val repository = TestCaseRepository.shared(context)
+                                        val snapshot = identity.executionId?.let(repository::execution)?.takeIf(identity::matches)
+                                        val environment = TestRunEnvironment.read(context, snapshot?.contract?.targetApp)
+                                        var preparedGoal = ""
+                                        val executor = TestExecutionService { goal, _ -> preparedGoal = goal }
+                                        if (snapshot != null) {
+                                            require(snapshot.contract.targetApp == null || environment.appVersion != null) {
+                                                "请先安装指定的测试应用。"
+                                            }
+                                            executor.restart(snapshot, conversationId) { receipt ->
+                                                repository.recordRestart(snapshot, receipt, environment)
+                                            }
+                                        } else {
+                                            require(identity.mode == null) { "找不到原测试记录，请从用例库重新运行。" }
+                                            val record = requireNotNull(repository.case(identity.caseId)) { "找不到原测试用例。" }
+                                            val revision = requireNotNull(record.revisions.firstOrNull { it.version == identity.caseVersion }) {
+                                                "找不到原测试用例版本。"
+                                            }
+                                            executor.start(revision.contract, conversationId, record.id, revision.version) { receipt ->
+                                                repository.recordExecution(record.id, revision.version, receipt.executionId, receipt.startedAtMs,
+                                                    TestRunEnvironment.read(context, revision.contract.targetApp))
+                                            }
+                                        }
+                                        preparedGoal
+                                    }
+                                }.onFailure {
+                                    Toast.makeText(context, it.message ?: "无法重新运行测试。", Toast.LENGTH_LONG).show()
+                                }
+                            }
                         },
                         openReport = openReport, openPlayback = openPlayback,
                     )
@@ -817,7 +855,8 @@ private fun LazyListScope.exchange(
     openReport: (String) -> Unit = {}, openPlayback: (String) -> Unit = {},
 ) {
     if (ex.goal.isNotEmpty()) item("u$index") {
-        JumpHighlight(highlightKey == "u$index", reduceMotion) { UserBubble(ex.goal, conversationId, key = "u$index") }
+        val text = if (BuildConfig.BUILD_TYPE == "workspace") displayTestGoal(ex.goal) else ex.goal
+        JumpHighlight(highlightKey == "u$index", reduceMotion) { UserBubble(text, conversationId, key = "u$index") }
     }
     val paused = ex.status is ExchangeStatus.Paused || ex.status is ExchangeStatus.WaitingUnlock ||
         ex.status is ExchangeStatus.NeedsTakeover || ex.status is ExchangeStatus.NeedsConfirmation ||
@@ -1297,7 +1336,7 @@ private fun StatusCard(
                 Text(stringResource(R.string.chat_not_done), style = MikaType.BodyStrong, color = MikaTheme.colors.ink)
             }
             Text(status.reason, Modifier.padding(top = 4.dp), style = CardBody, color = MikaTheme.colors.ink2)
-            RecoveryActions(runId, recover)
+            RecoveryActions(runId, goal, recover)
             ReplyActions(runId, openRun, loadSource, openSource, null, receipt, openReport, openPlayback)
         }
         // 停止后补上的交代当作这一轮的回答,排在「已停止」下面;还在写时一行小字
@@ -1313,7 +1352,7 @@ private fun StatusCard(
                     }
                 }
             }
-            RecoveryActions(runId, recover)
+            RecoveryActions(runId, goal, recover)
             ReplyActions(runId, openRun, loadSource, openSource, null, receipt, openReport, openPlayback)
         }
     }
@@ -1321,11 +1360,13 @@ private fun StatusCard(
 
 /** 终态后旧现场已经释放:两个按钮都开新运行,区别只是是否沿用摘要里的已确认进度。 */
 @Composable
-private fun RecoveryActions(runId: String?, recover: (Boolean) -> Unit) {
+private fun RecoveryActions(runId: String?, goal: String, recover: (Boolean) -> Unit) {
     if (runId == null) return
     Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         CardButton(stringResource(R.string.chat_restart_task), onClick = { recover(false) })
-        CardButton(stringResource(R.string.chat_resume_checkpoint), primary = true, onClick = { recover(true) })
+        if (BuildConfig.BUILD_TYPE != "workspace" || parseTestRunIdentity(goal) == null) {
+            CardButton(stringResource(R.string.chat_resume_checkpoint), primary = true, onClick = { recover(true) })
+        }
     }
 }
 

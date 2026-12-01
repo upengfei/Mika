@@ -20,6 +20,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AppAccessEnforcementTest {
+    @Test fun failedTestLaunchKeepsItsErrorWhenTheVirtualDisplayIsEmpty() = runTest {
+        var launches = 0
+        val native = object : ScreenPort by FakeScreen() {
+            override suspend fun openApp(packageName: String, cold: Boolean): ActionResult {
+                launches++
+                return ActionResult.Failed("app_not_in_front")
+            }
+        }
+        val screen = AppAccessScreenPort(native, AppAccessPolicy.ALLOW, packages = { emptyList() },
+            onlyPackage = "com.example.target", clock = { testScheduler.currentTime })
+        val executor = ActionExecutor(toolDispatcher(screen), OperationGuards(), null, gate = {},
+            recorder = ActionRecorder(com.wangzan101.mika.core.record.RunSink.NONE), autonomous = true)
+        val outcome = executor.run(
+            Part.ToolCall("launch", "phone_launch_app", """{"package":"com.example.target"}"""), Origin.Model(1),
+        )
+        assertEquals(1, launches)
+        assertTrue(outcome is ActionOutcome.Ran)
+        assertEquals(kotlinx.serialization.json.JsonPrimitive("app_not_in_front"), (outcome as ActionOutcome.Ran).content["error"])
+    }
+
     @Test fun blockedScreenIsRefusedBeforeReadButShellStillRuns() = runTest {
         var reads = 0
         var commands = 0

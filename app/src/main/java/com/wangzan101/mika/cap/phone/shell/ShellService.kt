@@ -724,13 +724,21 @@ class ShellService(
      * IActivityTaskManager.moveRootTaskToDisplay(taskId, displayId),即 `am display move-stack` 背后的调用。
      * 真机(安卓 14)手动验证:任务在虚拟屏与主屏之间双向都能挪。Mika 启动的任务都是根任务。
      */
-    override fun moveTask(taskId: Int, displayId: Int): Boolean = try {
-        taskManager.javaClass.getMethod("moveRootTaskToDisplay", Int::class.java, Int::class.java)
-            .invoke(taskManager, taskId, displayId)
-        true
-    } catch (t: Throwable) {
-        Log.w(TAG, "moveRootTaskToDisplay unavailable, falling back to am", t)
-        exec("am", "display", "move-stack", "$taskId", "$displayId") == 0
+    override fun moveTask(taskId: Int, displayId: Int): Boolean {
+        if (displayId < 0) return false
+        // 任务可能在「继续」之前已经回来，Android 会拒绝重复移动到同一块屏。
+        if (displayOfTask(taskId) == displayId) return true
+        return try {
+            taskManager.javaClass.getMethod("moveRootTaskToDisplay", Int::class.java, Int::class.java)
+                .invoke(taskManager, taskId, displayId)
+            true
+        } catch (t: Throwable) {
+            // 系统也可能在查询与移动之间把任务挪回来了。
+            if (displayOfTask(taskId) == displayId) return true
+            Log.w(TAG, "moveRootTaskToDisplay unavailable, falling back to am", t)
+            exec("am", "display", "move-stack", "$taskId", "$displayId") == 0 ||
+                displayOfTask(taskId) == displayId
+        }
     }
 
     /**

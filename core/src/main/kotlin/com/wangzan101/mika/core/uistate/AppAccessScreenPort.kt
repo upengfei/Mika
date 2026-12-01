@@ -3,7 +3,9 @@ package com.wangzan101.mika.core.uistate
 import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.access.AppAccessPolicy
 import com.wangzan101.mika.core.access.AppAccessState
+import com.wangzan101.mika.core.agent.RunProgress
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 手机端口的应用访问边界:每个 [ScreenPort] 成员都在这里显式写出(不用 `by` 委托),端口以后加的成员不会不经检查就漏过去;
@@ -24,6 +26,7 @@ class AppAccessScreenPort(
     private val windowToken: (() -> Long)? = null,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val onlyPackage: String? = null,
+    private val onTargetWait: (RunProgress.WaitingForTarget?) -> Unit = {},
 ) : ScreenPort {
     /** 上一次核对通过时的窗口计数、名单版本、是否在保护 Mika 自己的界面、时刻。 */
     private class Verified(val token: Long, val revision: Long, val guarded: Boolean, val at: Long)
@@ -31,11 +34,28 @@ class AppAccessScreenPort(
     @Volatile private var verified: Verified? = null
 
     override suspend fun checkAppAccess() {
+        if (onlyPackage != null) {
+            awaitTestTarget { if (testTargetPresent(packages())) Unit else null }
+        } else {
+            checkOrdinaryAccess()
+        }
+    }
+
+    /** 预览帧只做即时核对，不启动任务的等待。 */
+    suspend fun checkAppAccessNow() {
+        if (onlyPackage == null) {
+            checkOrdinaryAccess()
+        } else if (!testTargetPresent(packages())) {
+            throw AppAccessDenied("app_access_test_scope", null)
+        }
+    }
+
+    private suspend fun checkOrdinaryAccess() {
         val state = appAccess.current()
         if (!state.available) throw AppAccessDenied("app_access_unavailable", null)
         val guarded = protectedUi()
-        if (onlyPackage == null && state.blocked.isEmpty() && !guarded) return
-        if (onlyPackage == null && stillVerified(state, guarded)) return
+        if (state.blocked.isEmpty() && !guarded) return
+        if (stillVerified(state, guarded)) return
         val token = windowToken?.invoke()
         verify(state, packages(), guarded, token)
     }
@@ -59,9 +79,6 @@ class AppAccessScreenPort(
             s = appAccess.current()
         }
         if (!s.available) throw AppAccessDenied("app_access_unavailable", null)
-        if (onlyPackage != null && (targets.isEmpty() || targets.any { it != onlyPackage })) {
-            throw AppAccessDenied("app_access_test_scope", targets.firstOrNull { it != onlyPackage })
-        }
         for (pkg in targets) {
             if (guarded && ownPackage != null && pkg == ownPackage) throw AppAccessDenied("app_access_protected", pkg)
             s.denial(pkg)?.let { throw it }
@@ -69,12 +86,61 @@ class AppAccessScreenPort(
         verified = t?.let { Verified(it, s.revision, guarded, clock()) }
     }
 
+    private fun testTargetPresent(found: List<String?>): Boolean {
+        val target = checkNotNull(onlyPackage)
+        appAccess.current().denial(target)?.let { throw it }
+        if (protectedUi() && ownPackage != null && ownPackage in found) {
+            throw AppAccessDenied("app_access_protected", ownPackage)
+        }
+        found.firstOrNull { !it.isNullOrBlank() && it != target }?.let {
+            throw AppAccessDenied("app_access_test_scope", it)
+        }
+        return found.isNotEmpty() && found.all { it == target }
+    }
+
+    /** 只重试识别窗口。探针读不到归属时才开始计时，识别出其他包会立即退出。 */
+    private suspend fun <T : Any> awaitTestTarget(probe: suspend () -> T?): T {
+        probe()?.let { return it }
+        try {
+            repeat(2) { round ->
+                val started = clock()
+                var lastSeconds = 0
+                val result = withTimeoutOrNull(TARGET_WAIT_MS) {
+                    var verified: T? = null
+                    while (verified == null) {
+                        val remaining = TARGET_WAIT_MS - (clock() - started)
+                        val seconds = ((remaining + 999) / 1_000).toInt().coerceIn(1, TARGET_WAIT_SECONDS)
+                        if (seconds != lastSeconds) {
+                            onTargetWait(RunProgress.WaitingForTarget(seconds, retry = round > 0))
+                            lastSeconds = seconds
+                        }
+                        verified = probe()
+                        if (verified == null) delay(TARGET_POLL_MS)
+                    }
+                    verified
+                }
+                if (result != null) return result
+            }
+            throw AppAccessDenied(AppAccessDenied.TEST_TARGET_TIMEOUT, null)
+        } finally {
+            onTargetWait(null)
+        }
+    }
+
     /** 读一屏:读到的就带着窗口归属,读完拿它核对;端口不给窗口时退回问窗口。 */
     private suspend fun observed(read: suspend () -> ScreenSnapshot): ScreenSnapshot {
+        if (onlyPackage != null) return awaitTestTarget {
+            if (!testTargetPresent(packages())) null
+            else {
+                val snap = read()
+                val found = snap.accessPackages() ?: listOfNotNull(snap.packageName).ifEmpty { packages() }
+                snap.takeIf { testTargetPresent(found) && it.packageName == onlyPackage }
+            }
+        }
         val state = appAccess.current()
         if (!state.available) throw AppAccessDenied("app_access_unavailable", null)
         val guarded = protectedUi()
-        if (onlyPackage == null && state.blocked.isEmpty() && !guarded) return read()
+        if (state.blocked.isEmpty() && !guarded) return read()
         // 计数先取:读的过程中窗口变了,下一次就不沿用
         val token = windowToken?.invoke()
         val snap = read()
@@ -89,6 +155,18 @@ class AppAccessScreenPort(
         return value
     }
 
+    /** 窗口在读取期间失去归属时丢掉该次内容，只在重新核实窗口后再读取。 */
+    private suspend fun <T> checkedRead(read: suspend () -> T): T {
+        if (onlyPackage == null) return checked(read)
+        return awaitTestTarget {
+            if (!testTargetPresent(packages())) null
+            else {
+                val value = read()
+                if (testTargetPresent(packages())) Unit to value else null
+            }
+        }.second
+    }
+
     private fun target(packageName: String) {
         if (onlyPackage != null && packageName != onlyPackage) throw AppAccessDenied("app_access_test_scope", packageName)
         appAccess.current().denial(packageName)?.let { throw it }
@@ -97,11 +175,11 @@ class AppAccessScreenPort(
     // ---------- 读屏 ----------
     override suspend fun snapshot() = observed { inner.snapshot() }
     override suspend fun peek() = observed { inner.peek() }
-    override suspend fun screenshotPng() = checked { inner.screenshotPng() }
-    override suspend fun readVisibleText() = checked { inner.readVisibleText() }
-    override suspend fun frameGrid() = checked { inner.frameGrid() }
-    override suspend fun isProtected() = checked { inner.isProtected() }
-    override suspend fun checkScreen() = checked { inner.checkScreen() }
+    override suspend fun screenshotPng() = checkedRead { inner.screenshotPng() }
+    override suspend fun readVisibleText() = checkedRead { inner.readVisibleText() }
+    override suspend fun frameGrid() = checkedRead { inner.frameGrid() }
+    override suspend fun isProtected() = checkedRead { inner.isProtected() }
+    override suspend fun checkScreen() = checkedRead { inner.checkScreen() }
 
     // ---------- 在当前屏上的动作 ----------
     override suspend fun tapRef(ref: String, snapshotId: String) = checked { inner.tapRef(ref, snapshotId) }
@@ -170,6 +248,9 @@ class AppAccessScreenPort(
     companion object {
         /** 有认不出归属的窗口时,隔多久再问一次(刚开的窗口要一会儿才读得到)。 */
         const val RETRY_MS = 100L
+        private const val TARGET_WAIT_SECONDS = 15
+        private const val TARGET_WAIT_MS = TARGET_WAIT_SECONDS * 1_000L
+        private const val TARGET_POLL_MS = 250L
 
         /** 核对结果在窗口没变时最多沿用多久;兜住窗口事件来晚的那一小段。 */
         const val CHECK_TTL_MS = 1_000L

@@ -227,7 +227,10 @@ class ActionExecutor(
         if (changes && s.preset == null && !failed) recorder.noteChange(mark)
         val durationMs = recorder.now() - started
         val resolved = s.followUp.resolve(raw) ?: return ActionOutcome.Cancelled(s.before)
-        tools.interfaces.checkAppAccess(tools.declared(call.name), after = true)
+        // A failed launch has no target screen to verify. Keep its launch error.
+        if (!(failed && s.verb == Verb.LaunchApp)) {
+            tools.interfaces.checkAppAccess(tools.declared(call.name), after = true)
+        }
 
         val after = subVerdicts.toMutableList()
         after += if (s.offScreen) offScreen?.result(call.name, s.args, resolved.content).orEmpty() else guards.result(call.name, resolved.content)

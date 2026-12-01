@@ -269,6 +269,8 @@ class AgentDisplayTest {
         try {
             assertTrue(shell.moveTask(task, other.displayId))
             assertEquals(task, pollUntil(3_000) { shell.topTaskId(other.displayId).takeIf { it == task } })
+            assertTrue("Task already on the requested display should count as moved", shell.moveTask(task, other.displayId))
+            assertEquals(other.displayId, shell.displayOfTask(task))
             assertNotEquals(task, shell.topTaskId(d.displayId))
         } finally {
             other.release()

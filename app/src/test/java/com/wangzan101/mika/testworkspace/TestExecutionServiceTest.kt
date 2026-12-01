@@ -18,6 +18,70 @@ import org.junit.rules.TemporaryFolder
 class TestExecutionServiceTest {
     @get:Rule val tmp = TemporaryFolder()
 
+    @Test fun restartUsesANewExecutionForTheOriginalExploration() {
+        val repository = TestCaseRepository(tmp.root.resolve("cases.json"))
+        val environment = TestRunEnvironment("com.example.target", "1#1", "test device", "test build")
+        val contract = TestTaskContract(id = "explore-login", command = "检查登录",
+            targetApp = environment.appPackage, modelPolicy = TestModelPolicy("fixed", "p1"))
+        var goal = ""
+        val service = TestExecutionService { text, _ -> goal = text }
+        val original = service.start(contract, mode = TestRunMode.Exploration) {
+            repository.recordExploration(TestCaseRepository.DEFAULT_PROJECT, contract, it, environment)
+        }
+        val originalSnapshot = requireNotNull(repository.execution(original.executionId))
+
+        val restarted = service.restart(originalSnapshot, "chat") {
+            repository.recordRestart(originalSnapshot, it, environment)
+        }
+        val snapshot = requireNotNull(repository.execution(restarted.executionId))
+        assertFalse(original.executionId == restarted.executionId)
+        assertTrue(parseTestRunIdentity(goal)?.matches(snapshot) == true)
+        assertEquals(originalSnapshot.contract, snapshot.contract)
+        assertEquals(TestRunMode.Exploration, snapshot.mode)
+        assertEquals(originalSnapshot, repository.execution(original.executionId))
+    }
+
+    @Test fun testChatShowsChineseStepsAndHidesIdentifiersAndInlineCredentials() {
+        val goal = """
+            重新开始：使用 tester@example.com/fakepassword 登录
+
+            Required steps:
+            1. phone_launch_app com.example.target
+
+            Test case id: check
+            Test execution id: old-execution
+            Test run mode: Exploration
+            Test exploration target: com.example.target
+            Assertions to verify:
+            - verify: 登录成功
+        """.trimIndent()
+        val display = displayTestGoal(goal)
+        assertTrue(display.contains("1. 打开应用 com.example.target"))
+        assertTrue(display.contains("执行方式：AI 探索"))
+        assertTrue(display.contains("验收条件\n• 登录成功"))
+        assertFalse(display.contains("old-execution"))
+        assertFalse(display.contains("fakepassword"))
+        assertEquals("old-execution", parseTestRunIdentity(goal)?.executionId)
+    }
+
+    @Test fun exportedReportDescribesLaunchFailureInChinese() {
+        val store = com.wangzan101.mika.record.RunStore(tmp.root.resolve("files"), { null }, 30, { 1_760_000_000_000L }, { it })
+        val handle = store.open("检查登录\nTest case id: check\nTest run mode: Exploration")
+        handle.event(com.wangzan101.mika.core.record.RunEvent.ToolResult(2, 1, "phone_launch_app",
+            """{"ok":false,"error":"app_not_in_front"}""", null, null))
+        handle.event(com.wangzan101.mika.core.record.RunEvent.TaskEnded(3, "failed", "应用未打开"))
+        handle.close()
+
+        val reports = TestRunRepository(store, tmp.root.resolve("archive"))
+        val html = reports.exportHtml(handle.runId, tmp.root.resolve("report.html")).readText()
+        assertTrue(html.contains("测试运行报告"))
+        assertTrue(html.contains("执行方式：AI 探索"))
+        assertTrue(html.contains("第 1 步 · 打开应用 · 目标应用未出现在测试虚拟屏"))
+        assertTrue(reports.failureEvidence(handle.runId).single().detail.contains("目标应用未出现在测试虚拟屏"))
+        assertFalse(html.contains("app_not_in_front"))
+        assertFalse(html.contains("Test run mode"))
+    }
+
     @Test fun exportedReportRefreshesBackgroundUsageAfterInitialArchive() = kotlinx.coroutines.runBlocking {
         val store = com.wangzan101.mika.record.RunStore(tmp.root.resolve("files"), { null }, 30, { 1_760_000_000_000L }, { it })
         val handle = store.open("检查页面\nTest case id: check\nTest case version: 1")
@@ -179,7 +243,7 @@ class TestExecutionServiceTest {
         handle.close()
         val reports = TestRunRepository(store, File(tmp.root, "reports"))
         val html = reports.archive(handle.runId).resolve("report.html").readText()
-        assertTrue(html.contains("Result: fail"))
+        assertTrue(html.contains("结果 失败"))
         assertTrue(html.contains("金额不匹配"))
         assertTrue(html.contains("screens/999999.jpg"))
         assertTrue(html.contains("data:image/jpeg;base64,AQID"))

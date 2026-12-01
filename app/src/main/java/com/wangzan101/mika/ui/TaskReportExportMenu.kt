@@ -25,6 +25,7 @@ import java.io.IOException
 @Composable
 internal fun ReportExportMenu(runId: String, report: TaskReport?) {
     val context = LocalContext.current
+    val appName = stringResource(R.string.app_name)
     val scope = LocalLifecycleOwner.current.lifecycleScope
     var open by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
@@ -55,7 +56,7 @@ internal fun ReportExportMenu(runId: String, report: TaskReport?) {
                 DropdownMenuItem(text = { Text(label) }, onClick = {
                     open = false
                     val format = TaskReportExport.Format.entries[index]
-                    val name = "Mika-${runId}.${format.extension}"
+                    val name = "$appName-$runId.${format.extension}"
                     when (index) { 0 -> md.launch(name); 1 -> word.launch(name); else -> txt.launch(name) }
                 })
             }

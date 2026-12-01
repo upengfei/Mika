@@ -5,6 +5,9 @@ import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.core.record.PlaybackMark
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.record.RunStore
+import com.wangzan101.mika.testworkspace.displayTestGoal
+import com.wangzan101.mika.testworkspace.displayTestText
+import com.wangzan101.mika.testworkspace.parseTestRunIdentity
 import java.io.File
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -47,7 +50,14 @@ class TaskReportViewModel(private val store: RunStore, val runId: String) {
         val available = all.filter { screen(it.frame.screenshotId)?.length()?.let { n -> n > 0 } == true }
         val pages = keyPages(events, answer, steps, available)
         val frames = available
-        return TaskReport(timeline.header, answer, steps, frames, pages, stages(steps, frames, pages), all.size - available.size)
+        val header = timeline.header
+        val isTestRun = parseTestRunIdentity(header.goal) != null
+        val shownHeader = if (isTestRun) header.copy(
+            goal = displayTestGoal(header.goal),
+            criteria = header.criteria.map(::displayTestText),
+        ) else header
+        val shownAnswer = if (isTestRun) displayTestText(answer) else answer
+        return TaskReport(shownHeader, shownAnswer, steps, frames, pages, stages(steps, frames, pages), all.size - available.size)
     }
 
     fun screen(id: Int): File? = store.screen(runId, id)

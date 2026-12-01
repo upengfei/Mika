@@ -48,6 +48,9 @@ object StatusCopy {
         is RunProgress.Task -> p.display
         // 只是在等另一个任务,不要用户做什么
         is RunProgress.WaitingForApp -> tr(R.string.progress_waiting_app, p.app)
+        is RunProgress.WaitingForTarget -> tr(
+            if (p.retry) R.string.progress_retrying_target else R.string.progress_waiting_target, p.seconds,
+        )
     }
 
     /** 付款接管的商品、金额、地址,一行一项;都没有时为 null。卡片和通知共用。 */

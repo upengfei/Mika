@@ -48,6 +48,8 @@ import com.wangzan101.mika.testworkspace.TestCaseReplayStatus
 import com.wangzan101.mika.testworkspace.TestCaseReplayState
 import com.wangzan101.mika.testworkspace.rememberTestCaseReplayStates
 import com.wangzan101.mika.testworkspace.testRunResult
+import com.wangzan101.mika.testworkspace.displayTestGoal
+import com.wangzan101.mika.testworkspace.displayTestText
 import com.wangzan101.mika.testworkspace.ManagedTestCase
 import com.wangzan101.mika.testworkspace.TestCaseImportPolicy
 import com.wangzan101.mika.testworkspace.TestCaseProject
@@ -656,7 +658,9 @@ fun TestWorkspaceScreen(
                 val status = workspaceRunStatus(run)
                 GroupCard {
                     Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text(snapshot?.contract?.name ?: caseRecord?.current?.contract?.name ?: run.goal.substringBefore("\n\nRequired steps:").take(88), style = MikaType.BodyStrong, color = MikaTheme.colors.ink)
+                        val title = snapshot?.contract?.name ?: caseRecord?.current?.contract?.name
+                            ?: displayTestGoal(run.goal).lineSequence().firstOrNull { it.isNotBlank() } ?: "测试运行"
+                        Text(displayTestText(title).take(88), style = MikaType.BodyStrong, color = MikaTheme.colors.ink)
                         Text("${stringResource(R.string.test_workspace_run_id)} ${run.id}", style = MikaType.Caption, color = MikaTheme.colors.ink3, modifier = Modifier.padding(top = 4.dp))
                         Text(
                             "${DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(run.startedAtMs))} · $status · ${run.steps} ${stringResource(R.string.test_workspace_steps)}",
@@ -671,7 +675,6 @@ fun TestWorkspaceScreen(
                             color = MikaTheme.colors.ink3,
                             modifier = Modifier.padding(top = 3.dp),
                         )
-                        (run.answerOrReason ?: run.verdict)?.let { Text(it, style = MikaType.Caption, color = MikaTheme.colors.ink2, modifier = Modifier.padding(top = 8.dp)) }
                         TextButton(onClick = { reportId = run.id; error = null }) { Text(stringResource(R.string.mp_home_view_report)) }
                         if (run.endedAtMs == null && identity?.executionId != null) {
                             TextButton(onClick = { onCancelRun(identity.executionId) }) { Text(stringResource(R.string.mp_home_stop)) }
@@ -682,7 +685,7 @@ fun TestWorkspaceScreen(
                                     val archived = runRepository.archive(run.id)
                                     pendingReportFile = File(archived, "report.html")
                                     exportHtmlReport.launch("test-${run.id}.html")
-                                }.onFailure { error = it.message ?: "Report export failed" }
+                                }.onFailure { error = "无法导出 HTML 报告。" }
                             }) { Text("HTML") }
                             TextButton(enabled = run.endedAtMs != null, onClick = {
                                 runCatching {
@@ -690,7 +693,7 @@ fun TestWorkspaceScreen(
                                     runRepository.archive(run.id)
                                     pendingReportFile = runRepository.exportZip(run.id, output)
                                     exportZipReport.launch("test-${run.id}.zip")
-                                }.onFailure { error = it.message ?: "Report export failed" }
+                                }.onFailure { error = "无法导出报告压缩包。" }
                             }) { Text("ZIP") }
                             TextButton(enabled = run.endedAtMs != null, onClick = {
                                 runCatching {
@@ -698,7 +701,7 @@ fun TestWorkspaceScreen(
                                     val output = File(context.cacheDir, "test-${run.id}.pdf")
                                     pendingReportFile = runRepository.exportPdf(run.id, output)
                                     exportPdfReport.launch("test-${run.id}.pdf")
-                                }.onFailure { error = it.message ?: "Report export failed" }
+                                }.onFailure { error = "无法导出 PDF 报告。" }
                             }) { Text("PDF") }
                         }
                     }

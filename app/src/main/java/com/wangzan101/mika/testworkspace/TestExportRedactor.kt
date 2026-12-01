@@ -28,7 +28,7 @@ internal object TestExportRedactor {
 
     private fun sanitizeText(value: String): String {
         val structured = runCatching { json.parseToJsonElement(value) }.getOrNull()
-        val sanitized = structured?.let { sanitize(it).toString() } ?: value
+        val sanitized = structured?.let { sanitize(it).toString() } ?: displayTestText(value)
         val assignmentSafe = assignment.replace(sanitized) { "${it.groupValues[1]}\"***\"" }
         return Redactor.network(body = assignmentSafe).body?.let(Redactor::text) ?: Redactor.text(assignmentSafe)
     }
@@ -43,7 +43,7 @@ internal object TestExportRedactor {
         is JsonPrimitive -> if (value.isString) {
             val content = value.content
             val nested = runCatching { json.parseToJsonElement(content) }.getOrNull()
-            JsonPrimitive(nested?.let { sanitize(it).toString() } ?: Redactor.text(content))
+            JsonPrimitive(nested?.let { sanitize(it).toString() } ?: Redactor.text(displayTestText(content)))
         } else value
     }
 }

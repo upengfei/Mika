@@ -333,6 +333,15 @@ class TestCaseRepository(
     }
 
     @Synchronized
+    internal fun recordRestart(source: TestCaseExecutionSnapshot, receipt: TestExecutionReceipt, environment: TestRunEnvironment) {
+        require(database.executions.none { it.executionId == receipt.executionId })
+        require(project(source.projectId)?.archived == false) { "测试项目不可用或已归档。" }
+        val snapshot = source.copy(executionId = receipt.executionId, startedAtMs = receipt.startedAtMs, environment = environment)
+        database = database.copy(executions = database.executions + snapshot)
+        persist()
+    }
+
+    @Synchronized
     fun export(caseId: String, version: Int? = null, format: TestTaskFormat = TestTaskFormat.JSON): String {
         val record = requireNotNull(case(caseId)) { "case does not exist" }
         val revision = version?.let { v -> record.revisions.firstOrNull { it.version == v } ?: error("case revision does not exist") } ?: record.current
