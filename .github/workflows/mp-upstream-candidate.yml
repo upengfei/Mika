@@ -67,6 +67,11 @@ jobs:
       - name: Verify candidate on CI
         if: steps.candidate.outputs.ready == 'true'
         run: bash tools/ci/gradle-with-network-retry.sh -Pkotlin.daemon.jvmargs=-Xmx4g :core:test :app:testDebugUnitTest :app:assembleWorkspace
+      - name: Enable KVM for the Android emulator
+        if: steps.candidate.outputs.ready == 'true'
+        run: |
+          sudo chown "$(id -u)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
       - name: Validate MP workspace startup
         if: steps.candidate.outputs.ready == 'true'
         uses: reactivecircus/android-emulator-runner@v2

@@ -65,6 +65,10 @@ jobs:
           MP_SIGNING_KEY_ALIAS: ${{ secrets.MP_SIGNING_KEY_ALIAS }}
           MP_SIGNING_KEY_PASSWORD: ${{ secrets.MP_SIGNING_KEY_PASSWORD }}
         run: bash tools/ci/gradle-with-network-retry.sh -Pkotlin.daemon.jvmargs=-Xmx4g :app:assembleWorkspace -PmpReleaseRepository=https://github.com/upengfei/Mika -PmpVersionCode=${{ steps.version.outputs.version_code }}
+      - name: Enable KVM for the Android emulator
+        run: |
+          sudo chown "$(id -u)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
       - name: Emulator startup smoke test
         uses: reactivecircus/android-emulator-runner@v2
         with:
