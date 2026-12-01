@@ -105,7 +105,7 @@ android {
             applicationIdSuffix = if (providers.gradleProperty("mpPreviewInstall").isPresent) ".test.preview" else ".test"
             versionNameSuffix = "-mp.$mpVersionCode"
             signingConfig = if (mpKeystorePath.isNullOrBlank()) signingConfigs.getByName("debug") else signingConfigs.getByName("mpRelease")
-            resValue("string", "app_name", "MP工作台")
+            resValue("string", "app_name", "Shike")
             buildConfigField("String", "UPDATE_RELEASE_REPOSITORY", "\"$mpReleaseRepository\"")
             buildConfigField("String", "UPDATE_RELEASE_API", "\"$mpReleaseApi\"")
             buildConfigField("String", "UPDATE_RELEASE_TAG_PREFIX", "\"mp-v\"")

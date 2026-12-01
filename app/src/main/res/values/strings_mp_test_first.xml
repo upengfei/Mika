@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="mp_about_title" translatable="false">关于 Shike</string>
     <string name="mp_home_current_project" translatable="false">当前项目</string>
     <string name="mp_home_prepare" translatable="false">准备测试</string>
     <string name="mp_home_manage_projects" translatable="false">管理项目</string>

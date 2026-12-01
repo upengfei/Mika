@@ -82,5 +82,5 @@ jobs:
           git merge-base --is-ancestor "$(cat mp-mika-baseline.txt)" HEAD
           git push origin HEAD:mp-workspace
           gh release create "$tag" app/build/outputs/apk/workspace/app-workspace.apk \
-            --repo upengfei/Mika --target "$(git rev-parse HEAD)" --title "MP工作台 $mp_version" \
+            --repo upengfei/Mika --target "$(git rev-parse HEAD)" --title "Shike $mp_version" \
             --notes "Mika 基线：$baseline。MP 集成：${GITHUB_SHA}。已通过单测与 Android 模拟器启动检查。"
