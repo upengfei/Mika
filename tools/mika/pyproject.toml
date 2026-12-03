@@ -12,6 +12,7 @@ dependencies = []
 
 [project.scripts]
 mika = "mika_cli:main"
+shike = "mika_cli:shike_main"
 
 [tool.setuptools]
 py-modules = ["mika_cli", "mika_notifications"]

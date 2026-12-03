@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shike_cli_install_prompt" translatable="false">请从 https://github.com/upengfei/Mika/releases 下载对应操作系统的 Shike CLI，解压后将 shike 或 shike.exe 放进电脑的 PATH。USB 需要 Android Platform-Tools。Wi-Fi 或私有 VPN 连接需要 HTTP 地址和私有令牌文件。使用 shike connect 验证连接，请勿在对话中粘贴令牌。</string>
+    <string name="shike_mcp_usb_client_instructions" translatable="false">在电脑的 MCP 客户端添加名为 shike 的 Streamable HTTP 服务器，地址为 http://127.0.0.1:%1$d/mcp。Authorization 请求头使用 Bearer 加上 Shike 启动命令在电脑输出的令牌。刷新工具列表后，确认手机顶部请求时间更新。</string>
+</resources>

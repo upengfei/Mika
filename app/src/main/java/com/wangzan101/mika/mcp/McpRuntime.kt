@@ -1,5 +1,6 @@
 package com.wangzan101.mika.mcp
 
+import com.wangzan101.mika.core.mcp.McpIdentity
 import com.wangzan101.mika.core.mcp.McpRpc
 import android.content.Context
 import android.content.Intent
@@ -56,7 +57,8 @@ class McpRuntime(
     @Volatile private var host: RemoteHost? = null
     private var hostListen = McpModes.Listen.Off
     private val records: RunExportSource? = (tasks as? RemoteTaskHub)?.let { hub -> RemoteRunExport(hub) { RunStore(context) } }
-    private val endpoints = RemoteEndpoints(tasks, BuildConfig.VERSION_NAME, device = device.access, history = history, records = records, calls = calls)
+    private val endpoints = RemoteEndpoints(tasks, BuildConfig.VERSION_NAME, device = device.access, history = history,
+        records = records, calls = calls, mcpIdentity = computerIdentity)
     private val relayAccess = RemoteAccess(token = { if (relaySettings.config.value.enabled) settings.token() else null })
     // 经网关来的请求要另开「允许经网关唤醒和解锁」才看得到屏幕能力;手机上的远程亮屏与解锁许可照样要开。
     private val relay = RelayClient(CoroutineScope(SupervisorJob() + Dispatchers.IO), { req ->
@@ -222,6 +224,11 @@ class McpRuntime(
 
     companion object {
         private const val TAG = "MikaMcp"
+        val computerIdentity = if (BuildConfig.BUILD_TYPE == "workspace") McpIdentity.Shike else McpIdentity.Mika
+        val cliName: String get() = computerIdentity.id
+        val usbCliCommand: String get() = if (computerIdentity == McpIdentity.Shike) {
+            "$cliName connect --package ${BuildConfig.APPLICATION_ID}"
+        } else "$cliName connect"
 
         /** 主用户的外部存储在 shell 里也叫 /sdcard;给人看的命令用短写法(和「用电脑启动」的脚本一样)。 */
         private fun shortPath(path: String) = HelperHandoff.usbCommand(path).removePrefix("adb shell sh ")
@@ -243,7 +250,7 @@ class McpRuntime(
         fun clientConfig(url: String, token: String): String = """
             {
               "mcpServers": {
-                "mika": {
+                "${computerIdentity.id}": {
                   "type": "http",
                   "url": "$url",
                   "headers": { "Authorization": "Bearer $token" }

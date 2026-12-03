@@ -153,7 +153,7 @@ internal fun ComputerAccessPage(
             transport == 2 -> relayGuide?.invoke(client == 1)
             transport == 1 -> NetworkGuide(ui, mcp = client == 1, onNetworkEnabled, onCopy)
             client == 0 -> GuideStep(stringResource(R.string.mcp_cli_connect), stringResource(R.string.mcp_cli_connect_sub),
-                stringResource(R.string.mcp_copy_command), { onCopy("mika connect") }, command = "mika connect")
+                stringResource(R.string.mcp_copy_command), { onCopy(McpRuntime.usbCliCommand) }, command = McpRuntime.usbCliCommand)
             else -> McpUsbGuide(ui, onCopy)
         }
 
@@ -257,7 +257,8 @@ private fun ConnectionStatus(ui: ComputerAccessUi) {
 
 @Composable
 private fun CliInstallGuide(onCopy: (String) -> Unit) {
-    val install = stringResource(R.string.mcp_cli_install_prompt)
+    val install = if (McpRuntime.cliName == "shike") stringResource(R.string.shike_cli_install_prompt)
+        else stringResource(R.string.mcp_cli_install_prompt)
     GuideStep(stringResource(R.string.mcp_cli_install), stringResource(R.string.mcp_cli_install_sub),
         stringResource(R.string.mcp_copy_install), { onCopy(install) })
 }
@@ -269,7 +270,8 @@ private fun McpUsbGuide(ui: ComputerAccessUi, onCopy: (String) -> Unit) {
     val forward = McpUsb.forward(ui.port)
     GuideStep(stringResource(R.string.mcp_usb_forward), stringResource(R.string.mcp_usb_forward_sub),
         stringResource(R.string.mcp_copy_command), { onCopy(forward) }, command = forward)
-    val instructions = stringResource(R.string.mcp_usb_client_instructions, ui.port)
+    val instructions = stringResource(if (McpRuntime.cliName == "shike") R.string.shike_mcp_usb_client_instructions
+        else R.string.mcp_usb_client_instructions, ui.port)
     GuideStep(stringResource(R.string.mcp_usb_client), stringResource(R.string.mcp_usb_client_sub),
         stringResource(R.string.mcp_copy_instructions), { onCopy(instructions) })
 }
@@ -294,7 +296,7 @@ private fun NetworkGuide(ui: ComputerAccessUi, mcp: Boolean, onNetworkEnabled: (
     }
     FooterNote(stringResource(R.string.mcp_address_foot))
     if (!mcp) {
-        val command = address?.let { "mika connect --url http://$it:${ui.port} --token-file /path/to/token" }
+        val command = address?.let { "${McpRuntime.cliName} connect --url http://$it:${ui.port} --token-file /path/to/token" }
         GroupCard {
             ListRow(MikaIcons.Code, stringResource(R.string.mcp_cli_connect), stringResource(R.string.mcp_cli_network_sub), first = true)
             command?.let { CommandText(it) }

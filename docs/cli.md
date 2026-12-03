@@ -24,6 +24,37 @@ flowchart LR
     CLI -->|"HTTP，可经 ADB 转发"| API
 ```
 
+## 连接 Shike
+
+在 [Shike Releases](https://github.com/upengfei/Mika/releases) 选择同一版本中的 Android APK 和对应系统的 `shike-cli-*`。桌面包自带 Python 运行时，解压后即可从任意目录调用。将程序放进 `PATH` 后可直接使用 `shike`。从本地源码安装仍可运行 `pipx install ./tools/mika`。
+
+| 系统 | 下载文件 |
+| --- | --- |
+| macOS Apple Silicon | `shike-cli-macos-arm64.tar.gz` |
+| macOS Intel | `shike-cli-macos-x64.tar.gz` |
+| Windows x64 | `shike-cli-windows-x64.zip` |
+| Linux x64 | `shike-cli-linux-x64.tar.gz` |
+| Linux ARM64 | `shike-cli-linux-arm64.tar.gz` |
+
+在 macOS 或 Linux 上，从解压目录把程序安装到用户目录。
+
+```bash
+mkdir -p "$HOME/.local/bin"
+install -m 755 shike "$HOME/.local/bin/shike"
+```
+
+如果 `~/.local/bin` 还不在 `PATH`，将 `export PATH="$HOME/.local/bin:$PATH"` 加到终端的启动文件，例如 `~/.zshrc` 或 `~/.bashrc`。Windows 用户把 `shike.exe` 放进固定目录，将该目录添加到用户的 `Path`，然后重新打开终端。更新时换成同一位置的新文件。macOS 发布包目前使用临时签名，首次运行下载的程序时可能需要在系统设置的「隐私与安全性」中确认打开。
+
+USB 模式使用 [Android Platform-Tools](https://developer.android.com/tools/releases/platform-tools) 里的 ADB，可通过 `PATH` 或 `--adb` 指定。Wi-Fi 或私有 VPN 可以直接使用连接地址和令牌文件。
+
+```bash
+shike --version
+shike connect
+shike doctor --json
+```
+
+ADB 会在选定设备上查找已安装的 Shike。两种 Shike 构建并存时，从目标 App 的电脑连接页复制含 `--package` 的命令，后续操作使用同一个包名。已有通过 `mika` 调用的脚本仍可使用。
+
 ## 安装与维护
 
 安装、升级、回退和卸载见 [CLI / Skill 安装指南](computer-install.md)。CLI 与 MCP 通常二选一。手机需要 task API v1,官方 APK 从 v0.1.23 起提供。

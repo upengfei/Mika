@@ -87,6 +87,10 @@ adb shell am start-foreground-service -n com.wangzan101.mika/.mcp.McpService -a 
 
 令牌和服务商的 API Key 一样加密存在手机上。关掉开关，端口就关了（USB 那种还开着的话，只留本机上的监听）。默认端口 8765 被手机上其他服务占用时，可以在「高级设置 › 监听端口」里换一个（1024–65535），改完立即生效；电脑上的 `connect` 和 `adb forward` 都以手机上显示的端口为准。
 
+### 连接 Shike
+
+Shike 的电脑连接页生成名为 `shike` 的 MCP 配置。连接后刷新工具列表，使用 `shike_run_task`、`shike_task_status`、`shike_wait_task` 等名称。已有配置可继续使用原连接名，直接发送的 `mika_*` 调用也会由 Shike 处理。
+
 ### 从电脑连接
 
 - **同一个 Wi-Fi**：用列表里那个 Wi-Fi 地址（通常是 `192.168.*.*` 或 `10.*.*.*`）。

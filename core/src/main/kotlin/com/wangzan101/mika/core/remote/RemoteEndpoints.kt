@@ -1,6 +1,7 @@
 package com.wangzan101.mika.core.remote
 
 import com.wangzan101.mika.core.device.DeviceAccess
+import com.wangzan101.mika.core.mcp.McpIdentity
 import com.wangzan101.mika.core.mcp.McpRpc
 import com.wangzan101.mika.core.mcp.McpTaskTools
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,6 +17,7 @@ class RemoteEndpoints(
     private val history: RemoteHistory? = null,
     private val records: RunExportSource? = null,
     private val calls: com.wangzan101.mika.core.calls.PhoneCallPort? = null,
+    private val mcpIdentity: McpIdentity = McpIdentity.Mika,
 ) {
     private val clients = LinkedHashMap<String, Long>()
     private val mutable = MutableStateFlow(RemoteActivity())
@@ -27,8 +29,10 @@ class RemoteEndpoints(
         val owner = req.accessOwner ?: "relay"
         val scopedTasks = tasks.scope(owner)
         val service = RemoteTaskService(scopedTasks, records = records?.scope(owner))
-        val rpc = McpRpc(McpTaskTools(service, device.takeIf { deviceAccess }, calls.takeIf { deviceAccess }), serverVersion) { remote, name -> seen(remote, name) }
-        if (req.path == McpRpc.PATH) return rpc.handle(req)
+        if (req.path == McpRpc.PATH) {
+            val tools = McpTaskTools(service, device.takeIf { deviceAccess }, calls.takeIf { deviceAccess })
+            return McpRpc(tools, serverVersion, mcpIdentity, ::seen).handle(req)
+        }
         if (req.path == RemoteTaskApi.ROOT || req.path.startsWith("${RemoteTaskApi.ROOT}/")) {
             seen(req.remote, req.header("x-mika-client")?.take(64))
             val api = RemoteTaskApi(service, serverVersion, device.takeIf { deviceAccess }, history.takeIf { historyAccess })

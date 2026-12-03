@@ -23,8 +23,9 @@ class McpRpcTest {
     private val seen = mutableListOf<String?>()
     private val rpc = McpRpc(McpTaskTools(fake), "0.1.test") { _, name -> seen += name }
 
-    private fun post(body: String, headers: Map<String, String> = emptyMap(), method: String = "POST"): HttpResponse =
-        rpc.handle(HttpRequest(method, "/mcp",
+    private fun post(body: String, headers: Map<String, String> = emptyMap(), method: String = "POST",
+        server: McpRpc = rpc): HttpResponse =
+        server.handle(HttpRequest(method, "/mcp",
             (mapOf("content-type" to "application/json", "accept" to "application/json, text/event-stream") + headers).mapKeys { it.key.lowercase() },
             body.toByteArray(), InetAddress.getLoopbackAddress()))
 
@@ -72,6 +73,35 @@ class McpRpcTest {
         assertEquals("t1", result["structuredContent"]!!.jsonObject["task_id"]!!.jsonPrimitive.content)
         val text = result["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content
         assertEquals("t1", Json.parseToJsonElement(text).jsonObject["task_id"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun shikeAdvertisesNewNamesAndAcceptsBothNamesInBothProtocolVersions() {
+        val shike = McpRpc(McpTaskTools(fake), "0.1.test", McpIdentity.Shike)
+        val initialized = post("""{"jsonrpc":"2.0","id":1,"method":"initialize"}""", server = shike)
+            .json()["result"]!!.jsonObject
+        assertEquals("shike", initialized["serverInfo"]!!.jsonObject["name"]!!.jsonPrimitive.content)
+        assertEquals("Shike", initialized["serverInfo"]!!.jsonObject["title"]!!.jsonPrimitive.content)
+        assertTrue(initialized["instructions"]!!.jsonPrimitive.content.contains("shike_run_task"))
+
+        val discovery = post("""{"jsonrpc":"2.0","id":2,"method":"server/discover","params":{${modernMeta()}}}""",
+            modernHeaders("server/discover"), server = shike).json()["result"]!!.jsonObject
+        assertEquals("shike", discovery["_meta"]!!.jsonObject[McpRpc.META_SERVER]!!.jsonObject["name"]!!.jsonPrimitive.content)
+        val list = post("""{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{${modernMeta()}}}""",
+            modernHeaders("tools/list"), server = shike).json()["result"]!!.jsonObject["tools"]!!.jsonArray
+        assertTrue(list.all { it.jsonObject["name"]!!.jsonPrimitive.content.startsWith("shike_") })
+        assertEquals(7, list.size)
+        val run = post("""{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"shike_run_task","arguments":{"goal":"check battery"}}}""",
+            server = shike)
+        val task = run.json()["result"]!!.jsonObject["structuredContent"]!!.jsonObject
+        for (name in listOf("mika_task_status", "shike_task_status")) {
+            val params = """{"name":"$name","arguments":{"task_id":"t1"},"""
+            val status = post("""{"jsonrpc":"2.0","id":5,"method":"tools/call","params":$params${modernMeta()}}}""",
+                modernHeaders("tools/call", name = name), server = shike)
+            assertEquals(task, status.json()["result"]!!.jsonObject["structuredContent"]!!.jsonObject)
+        }
+        val unavailable = post("""{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"shike_unlock_device"}}""",
+            server = shike)
+        assertEquals(McpRpc.INVALID_PARAMS, unavailable.errorCode())
     }
 
     @Test fun badArgumentsAreToolErrorsNotProtocolErrors() {

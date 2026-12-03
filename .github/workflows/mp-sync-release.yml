@@ -4,14 +4,53 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: mp-workspace-release
   cancel-in-progress: false
 
 jobs:
+  package-desktop-cli:
+    if: github.ref == 'refs/heads/mp-workspace'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            platform: macos-arm64
+          - runner: macos-15-intel
+            platform: macos-x64
+          - runner: windows-2022
+            platform: windows-x64
+          - runner: ubuntu-22.04
+            platform: linux-x64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the desktop packager
+        run: python -m pip install pyinstaller==6.19.0
+      - name: Package and test Shike CLI
+        run: python tools/ci/package-shike-cli.py --platform ${{ matrix.platform }} --output shike-desktop
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shike-cli-${{ matrix.platform }}
+          path: shike-desktop/shike-cli-*
+          if-no-files-found: error
+
   test-and-release:
+    needs: package-desktop-cli
+    permissions:
+      contents: write
     if: github.ref == 'refs/heads/mp-workspace'
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -75,6 +114,12 @@ jobs:
           api-level: 35
           arch: x86_64
           script: bash tools/ci/mp-workspace-smoke.sh app/build/outputs/apk/workspace/app-workspace.apk
+      - name: Download verified desktop packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shike-cli-*
+          path: shike-desktop
+          merge-multiple: true
       - name: Publish MP workspace release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -84,7 +129,15 @@ jobs:
           tag="mp-v$mp_version"
           baseline=$(git rev-parse --short "$(cat mp-mika-baseline.txt)")
           git merge-base --is-ancestor "$(cat mp-mika-baseline.txt)" HEAD
+          desktop_assets=(
+            shike-desktop/shike-cli-macos-arm64.tar.gz
+            shike-desktop/shike-cli-macos-x64.tar.gz
+            shike-desktop/shike-cli-windows-x64.zip
+            shike-desktop/shike-cli-linux-x64.tar.gz
+            shike-desktop/shike-cli-linux-arm64.tar.gz
+          )
+          for asset in "${desktop_assets[@]}"; do test -s "$asset"; done
           git push origin HEAD:mp-workspace
-          gh release create "$tag" app/build/outputs/apk/workspace/app-workspace.apk \
+          gh release create "$tag" app/build/outputs/apk/workspace/app-workspace.apk "${desktop_assets[@]}" \
             --repo upengfei/Mika --target "$(git rev-parse HEAD)" --title "Shike $mp_version" \
-            --notes "Mika 基线：$baseline。MP 集成：${GITHUB_SHA}。已通过单测与 Android 模拟器启动检查。"
+            --notes "Mika 基线：$baseline。MP 集成：${GITHUB_SHA}。附 Android APK 和 macOS、Windows、Linux 的 Shike CLI。已通过 Android 模拟器启动检查与桌面 CLI 连接测试。"

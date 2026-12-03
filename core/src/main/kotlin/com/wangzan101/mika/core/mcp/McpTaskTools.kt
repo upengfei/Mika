@@ -82,12 +82,12 @@ class McpTaskTools(
     ) + deviceTools?.tools.orEmpty() + callTools?.tools.orEmpty()
 
     /** MCP 的工具定义(tools/list 的一项)。 */
-    fun definitions(): JsonArray = buildJsonArray {
+    fun definitions(identity: McpIdentity = McpIdentity.Mika): JsonArray = buildJsonArray {
         tools.forEach { t ->
             add(buildJsonObject {
-                put("name", t.name)
-                put("description", t.description)
-                put("inputSchema", t.schema)
+                put("name", identity.toolName(t.name))
+                put("description", identity.wording(t.description))
+                put("inputSchema", if (identity == McpIdentity.Mika) t.schema else brandedSchema(t.schema, identity))
                 putJsonObject("annotations") {
                     put("readOnlyHint", t.readOnly)
                     if (!t.readOnly) put("destructiveHint", t.name != ANSWER)
@@ -97,19 +97,29 @@ class McpTaskTools(
         }
     }
 
+    private fun brandedSchema(schema: JsonObject, identity: McpIdentity): JsonObject {
+        val properties = schema["properties"] as? JsonObject ?: return schema
+        val branded = properties.mapValues { (_, value) ->
+            val property = value as? JsonObject ?: return@mapValues value
+            val description = property["description"] as? JsonPrimitive ?: return@mapValues value
+            JsonObject(property + ("description" to JsonPrimitive(identity.wording(description.content))))
+        }
+        return JsonObject(schema + ("properties" to JsonObject(branded)))
+    }
+
     fun has(name: String) = tools.any { it.name == name }
 
     /** 只做协议参数转换和 MCP 展示;业务规则由两个入口共用的 service 执行。 */
-    suspend fun call(name: String, args: JsonObject): JsonObject = try {
+    suspend fun call(name: String, args: JsonObject, identity: McpIdentity = McpIdentity.Mika): JsonObject = try {
         when (name) {
             RUN -> {
                 val requestId = if ("request_id" in args) string(args, "request_id").orEmpty() else null
-                describe(service.start(string(args, "goal").orEmpty(), optString(args, "conversation"), requestId))
+                describe(service.start(string(args, "goal").orEmpty(), optString(args, "conversation"), requestId), identity)
             }
-            STATUS -> describe(service.get(taskId(args)))
+            STATUS -> describe(service.get(taskId(args)), identity)
             WAIT -> service.wait(taskId(args), optInt(args, "timeout_s") ?: DEFAULT_WAIT_S).let { r ->
                 buildJsonObject {
-                    describe(r.task).forEach { (k, v) -> put(k, v) }
+                    describe(r.task, identity).forEach { (k, v) -> put(k, v) }
                     put("changed", r.changed)
                 }
             }
@@ -135,7 +145,7 @@ class McpTaskTools(
                 }
             }
             else -> if (deviceTools?.tools?.any { it.name == name } == true) deviceTools.call(name, args)
-                else if (callTools?.tools?.any { it.name == name } == true) callTools.call(name, args)
+                else if (callTools?.tools?.any { it.name == name } == true) callTools.call(name, args, identity)
                 else throw ToolError("Unknown tool: $name")
         }
     } catch (e: RemoteTaskError) {
@@ -144,19 +154,19 @@ class McpTaskTools(
             is RemoteTaskError.NoSuchTask -> "No MCP task with id ${e.id}"
             is RemoteTaskError.NoSuchRecord -> e.message.orEmpty()
             is RemoteTaskError.BadConversation -> "conversation must be one returned by an earlier MCP task (looks like mcp-<uuid>)"
-            is RemoteTaskError.NeedsPhone -> ON_PHONE_NOTE
-            is RemoteTaskError.QuestionClosed -> "The question is no longer open; check mika_task_status."
+            is RemoteTaskError.NeedsPhone -> identity.wording(ON_PHONE_NOTE)
+            is RemoteTaskError.QuestionClosed -> "The question is no longer open; check ${identity.toolName(STATUS)}."
             is RemoteTaskError.General -> e.message.orEmpty()
         })
     }
 
     private fun taskId(args: JsonObject) = string(args, "task_id").orEmpty()
 
-    private fun describe(task: RemoteTask): JsonObject = buildJsonObject {
+    private fun describe(task: RemoteTask, identity: McpIdentity): JsonObject = buildJsonObject {
         RemoteStatus.describe(task).forEach { (k, v) -> put(k, v) }
         when (RemoteStatus.of(task.state)) {
-            RemoteStatus.WAITING_ON_PHONE -> put("note", ON_PHONE_NOTE)
-            RemoteStatus.WAITING_FOR_ANSWER -> put("note", "Mika is asking a question. Reply with mika_answer; the user can also answer on the phone.")
+            RemoteStatus.WAITING_ON_PHONE -> put("note", identity.wording(ON_PHONE_NOTE))
+            RemoteStatus.WAITING_FOR_ANSWER -> put("note", identity.wording("Mika is asking a question. Reply with mika_answer; the user can also answer on the phone."))
         }
     }
 

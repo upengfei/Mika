@@ -89,8 +89,12 @@ class CliTest(unittest.TestCase):
         self.token_file = self.directory / "token"
         self.token_file.write_text(TOKEN)
 
-    def invoke(self, *args, server=None, script=SCRIPT, stdin=None, env=None, json_option="--json", parse=True):
+    def invoke(self, *args, server=None, script=SCRIPT, stdin=None, env=None, json_option="--json", parse=True, shike=False):
         command = [sys.executable, str(script)]
+        if shike:
+            command = [sys.executable, "-c",
+                       f"import sys; sys.path.insert(0, {str(script.parent)!r}); "
+                       "from mika_cli import shike_main; sys.exit(shike_main())"]
         if json_option is not None:
             command.append(json_option)
         if server:
@@ -134,6 +138,8 @@ elif args == ["get-state"]:
     if cfg.get("get_state_fails"):
         sys.exit(1)
     print("device")
+elif args[:3] == ["shell", "pm", "list"]:
+    print("\n".join("package:" + p for p in cfg.get("packages", [])))
 elif args[:2] == ["shell", "sh"]:
     print("bootstrap " + cfg["info"]["token"])
     sys.exit(cfg.get("bootstrap_exit", 0))
@@ -401,6 +407,28 @@ else:
                 ["shell", "cat", root + "/mcp-usb.json"],
             ], package_calls)
             self.assertEqual(2, calls().count(["-s", "phone-a", "forward", "tcp:0", "tcp:8766"]))
+
+    def test_shike_connect_uses_the_installed_build(self):
+        preview = "com.wangzan101.mika.test.preview"
+        with api() as server:
+            adb, env, _, calls = self.fake_adb(server, packages=["com.wangzan101.mika", preview])
+            result, body = self.invoke("connect", "--adb", str(adb), env=env, shike=True)
+            self.assertEqual(0, result.returncode, body)
+            root = f"/sdcard/Android/data/{preview}/files"
+            self.assertIn(["-s", "phone-a", "shell", "sh", root + "/connect-computer.sh"], calls())
+
+    def test_shike_requires_an_explicit_package_when_both_builds_are_installed(self):
+        release = "com.wangzan101.mika.test"
+        preview = release + ".preview"
+        with api() as server:
+            adb, env, _, calls = self.fake_adb(server, packages=[release, preview])
+            result, body = self.invoke("connect", "--adb", str(adb), env=env, shike=True)
+            self.assertEqual(2, result.returncode, body)
+            self.assertEqual("ambiguous_package", body["error"]["code"])
+            self.assertFalse(any(call[2:4] == ["shell", "sh"] for call in calls()))
+            result, body = self.invoke("connect", "--package", release, "--adb", str(adb), env=env, shike=True)
+            self.assertEqual(0, result.returncode, body)
+            self.assertIn(["-s", "phone-a", "shell", "cat", f"/sdcard/Android/data/{release}/files/mcp-usb.json"], calls())
 
     def test_adb_rejects_invalid_mika_packages_before_starting_adb(self):
         with api() as server:

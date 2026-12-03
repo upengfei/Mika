@@ -26,6 +26,7 @@ import uuid
 VERSION = "0.1.0"
 API = "/api/v1"
 DEFAULT_PACKAGE = "com.wangzan101.mika"
+SHIKE_PACKAGES = {DEFAULT_PACKAGE + ".test", DEFAULT_PACKAGE + ".test.preview"}
 MAX_RESPONSE = 4 * 1024 * 1024
 FILE_CHUNK = 128 * 1024
 MAX_ATTACH_BYTES = 200 * 1024 * 1024
@@ -33,7 +34,6 @@ MAX_ATTACH_FILES = 9
 HANDOFF = {"waiting_for_answer", "waiting_on_phone"}
 TERMINAL = {"done", "failed", "cancelled"}
 STATUSES = TERMINAL | HANDOFF | {"starting", "queued", "running", "paused"}
-RETRY_HINT = "Unlock the phone, open Mika once, then retry connect."
 
 
 class CliError(Exception):
@@ -257,6 +257,22 @@ def progress(args, message):
         print("mika: " + message, file=sys.stderr, flush=True)
 
 
+def phone_package(args, adb):
+    explicit = getattr(args, "mika_package", None)
+    if explicit:
+        return explicit
+    if getattr(args, "command_name", "mika") == "mika":
+        return DEFAULT_PACKAGE
+    installed = adb.run("shell", "pm", "list", "packages", DEFAULT_PACKAGE + ".test").splitlines()
+    matched = {entry.removeprefix("package:") for entry in installed if entry.startswith("package:")} & SHIKE_PACKAGES
+    if len(matched) == 1:
+        return matched.pop()
+    if matched:
+        raise CliError("ambiguous_package", "Both Shike builds are installed. Copy the connect command from the desired app or specify --package.",
+                       packages=sorted(matched))
+    raise CliError("package_not_found", "Shike was not found on this device. Open the Shike build or specify --package.")
+
+
 @contextlib.contextmanager
 def connection(args, secrets):
     if args.url:
@@ -273,11 +289,14 @@ def connection(args, secrets):
     if args.token_file:
         raise CliError("arguments", "--token-file requires --url; ADB reads the current token from the phone.")
     adb = Adb(args.adb, args.device or os.environ.get("ANDROID_SERIAL"))
-    package = getattr(args, "mika_package", DEFAULT_PACKAGE)
-    phone_files = f"/sdcard/Android/data/{package}/files"
     progress(args, "starting ADB server...")
     adb.start_server()
     adb.select()
+    package = phone_package(args, adb)
+    phone_files = f"/sdcard/Android/data/{package}/files"
+    command_name = getattr(args, "command_name", "mika")
+    app_name = command_name.capitalize()
+    retry_hint = f"Unlock the phone, open {app_name} once, then retry connect."
     if args.command == "connect":
         progress(args, "running phone bootstrap...")
         try:
@@ -285,27 +304,27 @@ def connection(args, secrets):
         except CliError as exc:
             if exc.code != "adb":
                 raise
-            raise CliError("adb", "Mika's phone bootstrap did not complete. " + RETRY_HINT) from None
+            raise CliError("adb", f"{app_name}'s phone bootstrap did not complete. " + retry_hint) from None
     try:
         info = json.loads(adb.run("shell", "cat", phone_files + "/mcp-usb.json"))
         if not isinstance(info, dict):
             raise ValueError()
     except ValueError:
-        raise CliError("connection_info", "Mika's connection information is invalid. " + RETRY_HINT) from None
+        raise CliError("connection_info", f"{app_name}'s connection information is invalid. " + retry_hint) from None
     except CliError as exc:
         if exc.code != "adb":
             raise
-        raise CliError("connection_info", "Mika's connection information could not be read. " + RETRY_HINT) from None
+        raise CliError("connection_info", f"{app_name}'s connection information could not be read. " + retry_hint) from None
     token = clean_token(info.get("token"))
     secrets.append(token)
     boot = adb.run("shell", "settings", "get", "global", "boot_count")
     if not boot.isdigit() or info.get("boot") != boot:
-        raise CliError("stale_connection", "The phone has rebooted; run mika connect to obtain current connection information.")
+        raise CliError("stale_connection", f"The phone has rebooted. Run {command_name} connect to obtain current connection information.")
     if type(info.get("api_version")) is not int or info["api_version"] != 1:
-        raise CliError("incompatible_api", "This Mika APK does not advertise task API v1; install a build with CLI support.")
+        raise CliError("incompatible_api", f"This {app_name} APK does not advertise task API v1. Install a build with CLI support.")
     port = info.get("port")
     if type(port) is not int or not 1 <= port <= 65535:
-        raise CliError("connection_info", "Mika's advertised port is invalid.")
+        raise CliError("connection_info", f"{app_name}'s advertised port is invalid.")
     local = adb.run("forward", "tcp:0", "tcp:" + str(port))
     if not local.isascii() or not local.isdigit() or not 1 <= int(local) <= 65535:
         raise CliError("adb", "ADB did not return a valid temporary forwarding port.")
@@ -654,7 +673,8 @@ def application_id(value):
     return value
 
 
-def parser():
+def parser(command_name="mika"):
+    app_name = command_name.capitalize()
     common = Parser(add_help=False)
     for flag, help_text in [
         ("--device", "ADB serial; required when more than one phone is online"),
@@ -666,11 +686,12 @@ def parser():
     common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Compact JSON output, including errors")
     common.add_argument("--request-timeout", type=request_timeout, default=argparse.SUPPRESS, help="HTTP timeout in seconds (default: 15; bounded waits get at least timeout + 5)")
     connection_options = Parser(add_help=False, parents=[common])
+    default_target = "the installed Shike build" if command_name == "shike" else DEFAULT_PACKAGE
     connection_options.add_argument("--package", dest="mika_package", type=application_id, default=argparse.SUPPRESS,
-                                    help=f"Mika application ID for ADB (default: {DEFAULT_PACKAGE})")
-    p = Parser(prog="mika", description="Delegate tasks to Mika on Android using task API v1.",
+                                    help=f"{app_name} application ID for ADB (default: {default_target})")
+    p = Parser(prog=command_name, description=f"Delegate tasks to {app_name} on Android using task API v1.",
                parents=[connection_options])
-    p.add_argument("--version", action="version", version="mika " + VERSION)
+    p.add_argument("--version", action="version", version=f"{command_name} {VERSION}")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("connect", help="Enable ADB computer access and verify task API", parents=[connection_options])
     sub.add_parser("doctor", help="Read connection and phone state without starting a task", parents=[connection_options])
@@ -724,7 +745,7 @@ def json_flag(argv):
     return False
 
 
-def main(argv=None):
+def main(argv=None, *, command_name="mika"):
     # Pipes default to the locale code page on Windows; agents read stdout as UTF-8 and stdin is documented as UTF-8.
     for stream in (sys.stdin, sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -733,18 +754,19 @@ def main(argv=None):
     secrets, code = [], 0
     compact = json_flag(argv)
     try:
-        args = parser().parse_args(argv)
+        args = parser(command_name).parse_args(argv)
+        args.command_name = command_name
         for key, default in {"device": None, "url": None, "token_file": None, "adb": "adb", "request_timeout": 15}.items():
             if not hasattr(args, key):
                 setattr(args, key, default)
         if hasattr(args, "mika_package"):
             if args.command in {"devices", "notification-doctor"}:
-                raise CliError("arguments", "Put the Mika --package option on connect, doctor, task or ui.")
+                raise CliError("arguments", "Put the connection --package option on connect, doctor, task or ui.")
             if args.url:
-                raise CliError("arguments", "The Mika --package option cannot be used with --url.")
+                raise CliError("arguments", "The connection --package option cannot be used with --url.")
         if args.command == "ui":
             if compact:
-                raise CliError("arguments", "The desk is interactive. Use mika ui without --json.")
+                raise CliError("arguments", f"The desk is interactive. Use {command_name} ui without --json.")
             if bool(args.url) != bool(args.token_file) or (args.url and args.device):
                 raise CliError("arguments", "Choose one ADB device or use --url with --token-file.")
             if args.url:
@@ -783,6 +805,10 @@ def main(argv=None):
         output = json.dumps(redacted, **style)
     print(output, file=sys.stdout if compact or code == 0 else sys.stderr)
     return code
+
+
+def shike_main(argv=None):
+    return main(argv, command_name="shike")
 
 
 if __name__ == "__main__":

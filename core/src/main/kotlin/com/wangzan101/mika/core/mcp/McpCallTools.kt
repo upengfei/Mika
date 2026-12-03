@@ -41,7 +41,7 @@ internal class McpCallTools(private val calls: PhoneCallPort) {
         McpTaskTools.Tool(TAKEOVER, "Stop AI audio and give the active call back to the handset without hanging up.", schema(TAKEOVER), false),
     )
 
-    suspend fun call(name: String, args: JsonObject): JsonObject {
+    suspend fun call(name: String, args: JsonObject, identity: McpIdentity = McpIdentity.Mika): JsonObject {
         val allowed = when (name) {
             DIAL -> setOf("number", "sim_id", CALL_TASK_FIELD)
             ANSWER, HANGUP -> setOf(CALL_ID_FIELD)
@@ -57,23 +57,23 @@ internal class McpCallTools(private val calls: PhoneCallPort) {
                 }
                 val sim = args["sim_id"]?.let {
                     (it as? JsonPrimitive)?.takeIf { p -> p.isString && p.content.isNotBlank() && p.content.length <= 200 }?.content
-                        ?: throw McpTaskTools.ToolError("sim_id must be a SIM id from mika_call_state")
+                        ?: throw McpTaskTools.ToolError("sim_id must be a SIM id from ${identity.toolName(STATE)}")
                 }
                 val task = try { parsePhoneCallTask(args[CALL_TASK_FIELD]) } catch (e: ArgError) {
                     throw McpTaskTools.ToolError(e.message ?: "Invalid task")
                 }
                 calls.dial(number.content, sim, task)
             }
-            ANSWER -> calls.answer(callId(args))
-            HANGUP -> calls.hangup(callId(args))
+            ANSWER -> calls.answer(callId(args, identity))
+            HANGUP -> calls.hangup(callId(args, identity))
             TAKEOVER -> calls.takeover()
             else -> throw McpTaskTools.ToolError("Unknown call tool")
         }
     }
 
-    private fun callId(args: JsonObject): String = (args[CALL_ID_FIELD] as? JsonPrimitive)
+    private fun callId(args: JsonObject, identity: McpIdentity): String = (args[CALL_ID_FIELD] as? JsonPrimitive)
         ?.takeIf { it.isString && it.content.isNotBlank() && it.content.length <= MAX_CALL_ID_LENGTH }?.content
-        ?: throw McpTaskTools.ToolError("call_id must be the ID returned by mika_call_state")
+        ?: throw McpTaskTools.ToolError("call_id must be the ID returned by ${identity.toolName(STATE)}")
 
     companion object {
         const val STATE = "mika_call_state"

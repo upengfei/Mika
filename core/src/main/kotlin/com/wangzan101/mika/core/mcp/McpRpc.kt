@@ -27,6 +27,7 @@ import java.util.Base64
 class McpRpc(
     private val tools: McpTaskTools,
     private val serverVersion: String,
+    private val identity: McpIdentity = McpIdentity.Mika,
     /** 每个过了门口、能读出来的请求:对方说自己是哪个客户端(没说时为空)。 */
     private val onRequest: (remote: java.net.InetAddress, clientName: String?) -> Unit = { _, _ -> },
 ) {
@@ -85,10 +86,10 @@ class McpRpc(
             "server/discover" -> buildJsonObject {
                 putJsonArray("supportedVersions") { (MODERN_VERSIONS + LEGACY_VERSIONS).forEach { add(it) } }
                 put("capabilities", capabilities())
-                put("instructions", INSTRUCTIONS)
+                put("instructions", identity.wording(INSTRUCTIONS))
             }
             "ping" -> JsonObject(emptyMap())
-            "tools/list" -> buildJsonObject { put("tools", tools.definitions()) }
+            "tools/list" -> buildJsonObject { put("tools", tools.definitions(identity)) }
             "tools/call" -> when (val r = callTool(params)) {
                 is Call.Done -> r.result
                 is Call.Bad -> return error(400, id, INVALID_PARAMS, r.message)
@@ -123,11 +124,11 @@ class McpRpc(
                     put("protocolVersion", if (asked in LEGACY_VERSIONS) asked!! else LEGACY_VERSIONS.first())
                     put("capabilities", capabilities())
                     put("serverInfo", serverInfo())
-                    put("instructions", INSTRUCTIONS)
+                    put("instructions", identity.wording(INSTRUCTIONS))
                 }
             }
             "ping" -> { onRequest(req.remote, null); JsonObject(emptyMap()) }
-            "tools/list" -> { onRequest(req.remote, null); buildJsonObject { put("tools", tools.definitions()) } }
+            "tools/list" -> { onRequest(req.remote, null); buildJsonObject { put("tools", tools.definitions(identity)) } }
             "tools/call" -> {
                 onRequest(req.remote, null)
                 when (val r = callTool(params)) {
@@ -148,18 +149,19 @@ class McpRpc(
     /** 工具名不认得、参数不是对象:协议错误。参数内容不对、任务找不到:工具执行出错(isError),交给对面的模型看着改。 */
     private fun callTool(params: JsonObject): Call {
         val name = (params["name"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return Call.Bad("params.name must be a string")
-        if (!tools.has(name)) return Call.Bad("Unknown tool: $name")
+        val handler = identity.handlerName(name)
+        if (!tools.has(handler)) return Call.Bad("Unknown tool: $name")
         val args = when (val a = params["arguments"]) {
             null, JsonNull -> JsonObject(emptyMap())
             is JsonObject -> a
             else -> return Call.Bad("params.arguments must be an object")
         }
         val out = try {
-            runBlocking { tools.call(name, args) }
+            runBlocking { tools.call(handler, args, identity) }
         } catch (e: McpTaskTools.ToolError) {
             return Call.Done(toolResult(e.message ?: "error", null, isError = true))
         } catch (e: Exception) {
-            return Call.Done(toolResult("Mika could not do that: ${e.message ?: e::class.simpleName}", null, isError = true))
+            return Call.Done(toolResult("${identity.title} could not do that: ${e.message ?: e::class.simpleName}", null, isError = true))
         }
         return Call.Done(toolResult(out.toString(), out, isError = false))
     }
@@ -171,7 +173,7 @@ class McpRpc(
     }
 
     private fun capabilities() = buildJsonObject { putJsonObject("tools") { put("listChanged", false) } }
-    private fun serverInfo() = buildJsonObject { put("name", "mika"); put("title", "Mika"); put("version", serverVersion) }
+    private fun serverInfo() = buildJsonObject { put("name", identity.id); put("title", identity.title); put("version", serverVersion) }
 
     private fun clientName(info: JsonElement?): String? =
         ((info as? JsonObject)?.get("name") as? JsonPrimitive)?.contentOrNull?.take(64)
