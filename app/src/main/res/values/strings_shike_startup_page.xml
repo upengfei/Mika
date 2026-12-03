@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="shike_startup_page" translatable="false">启动首页</string>
+    <string name="shike_startup_page_detail" translatable="false">下次从桌面冷启动时打开所选页面。</string>
+    <string name="shike_startup_page_workspace" translatable="false">测试工作区</string>
+    <string name="shike_startup_page_chat" translatable="false">聊天区</string>
+    <string name="shike_show_personal" translatable="false">显示个人助手入口</string>
+    <string name="shike_show_personal_detail" translatable="false">在设置的能力分组中显示个人助手。</string>
+</resources>

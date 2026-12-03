@@ -49,6 +49,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import androidx.compose.ui.platform.LocalContext
 import com.wangzan101.mika.settings.FeatureFlags
+import com.wangzan101.mika.settings.ShikeStartupPage
 import com.wangzan101.mika.cap.web.WebHandover
 import com.wangzan101.mika.cap.web.WebSites
 import com.wangzan101.mika.browser.UserBrowser
@@ -391,14 +392,20 @@ private fun MikaRoot(
 ) {
     val context = LocalContext.current
     var focusedCallHistoryId by remember { mutableStateOf<String?>(null) }
-    val personalStart = remember { FeatureFlags.get(context).personalStart() }
+    val flags = remember { FeatureFlags.get(context) }
     val workspace = BuildConfig.BUILD_TYPE == "workspace"
     val homeRoute = if (workspace) Route.TestWorkspace else Route.Chat
-    val firstRoute = when {
-        requestedConversation != null -> Route.Chat
-        workspace -> homeRoute
-        personalStart -> Route.Personal
-        else -> Route.Chat
+    val firstRoute = remember {
+        when {
+            requestedConversation != null -> Route.Chat
+            workspace && requestedExploration != null -> Route.TestWorkspace
+            workspace -> when (flags.shikeStartupPage()) {
+                ShikeStartupPage.TestWorkspace -> Route.TestWorkspace
+                ShikeStartupPage.Chat -> Route.Chat
+            }
+            flags.personalStart() -> Route.Personal
+            else -> Route.Chat
+        }
     }
     val nav = rememberNavStack(firstRoute, root = homeRoute)
     var filesFromDrawer by rememberSaveable { mutableStateOf(false) }

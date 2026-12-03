@@ -40,6 +40,7 @@ import com.wangzan101.mika.core.shell.BuiltinShellStatus
 import com.wangzan101.mika.record.RunStore
 import com.wangzan101.mika.settings.AccessibilityState
 import com.wangzan101.mika.settings.FeatureFlags
+import com.wangzan101.mika.settings.ShikeStartupPage
 import com.wangzan101.mika.settings.Prerequisites
 import com.wangzan101.mika.settings.Problem
 import com.wangzan101.mika.settings.ProviderStore
@@ -54,6 +55,7 @@ import com.wangzan101.mika.ui.components.ButtonKind
 import com.wangzan101.mika.ui.components.ButtonSize
 import com.wangzan101.mika.ui.components.GroupCard
 import com.wangzan101.mika.ui.components.GroupLabel
+import com.wangzan101.mika.ui.components.RadioRow
 import com.wangzan101.mika.ui.components.ListRow
 import com.wangzan101.mika.ui.components.MikaButton
 import com.wangzan101.mika.ui.components.MikaSwitch
@@ -124,6 +126,7 @@ fun SettingsScreen(
     val wechatState by wechat.state.collectAsState()
     val flags = remember { FeatureFlags.get(context) }
     var personalStart by remember { mutableStateOf(flags.personalStart()) }
+    var startupPage by remember { mutableStateOf(flags.shikeStartupPage()) }
     var parallelMax by remember { mutableIntStateOf(flags.parallelMax()) }
     var keepScreenOn by remember { mutableStateOf(flags.keepScreenOn()) }
     var showTaskCost by remember { mutableStateOf(flags.showTaskCost()) }
@@ -214,6 +217,8 @@ fun SettingsScreen(
             language = language, onOpenLanguage = { page = SettingsPage.Language },
             personalStart = personalStart,
             onPersonalStart = { flags.setPersonalStart(it); personalStart = it },
+            startupPage = startupPage.takeIf { BuildConfig.BUILD_TYPE == "workspace" },
+            onStartupPage = { flags.setShikeStartupPage(it); startupPage = it },
             autoArchiveDays = autoArchiveDays,
             onOpenAutoArchive = { editingAutoArchive = true },
             onOpenMemory = onOpenMemory,
@@ -420,7 +425,10 @@ fun SettingsContent(
     /** 自动归档:多久没有新消息的对话自动归档;0 表示关闭。 */
     autoArchiveDays: Int = 0,
     onOpenAutoArchive: () -> Unit = {},
+    startupPage: ShikeStartupPage? = null,
+    onStartupPage: (ShikeStartupPage) -> Unit = {},
 ) {
+    var choosingStartupPage by rememberSaveable { mutableStateOf(false) }
     val check = Prerequisites.check(status, hasMainModel = mainModel != null)
     PageScaffold(stringResource(R.string.settings_title), onBack) {
         StatusSummary(check, onProblem)
@@ -469,9 +477,16 @@ fun SettingsContent(
                 RowValue(notifText, notifTone)
                 RowChevron()
             }
+            if (startupPage != null) {
+                ListRow(MikaIcons.Home, stringResource(R.string.shike_startup_page), onClick = { choosingStartupPage = true }) {
+                    RowValue(stringResource(startupPage.titleRes))
+                    RowChevron()
+                }
+            }
             onPersonalStart?.let { change ->
-                val label = stringResource(R.string.settings_personal_start)
-                ListRow(MikaIcons.Spark, label, stringResource(R.string.settings_personal_start_sub)) {
+                val label = stringResource(if (startupPage == null) R.string.settings_personal_start else R.string.shike_show_personal)
+                val detail = stringResource(if (startupPage == null) R.string.settings_personal_start_sub else R.string.shike_show_personal_detail)
+                ListRow(MikaIcons.Spark, label, detail) {
                     MikaSwitch(personalStart, change, Modifier.semantics { contentDescription = label })
                 }
             }
@@ -515,6 +530,26 @@ fun SettingsContent(
                 RowChevron()
             }
         }
+    }
+    if (startupPage != null && choosingStartupPage) {
+        val dismiss = { choosingStartupPage = false }
+        MikaDialog(
+            onDismissRequest = dismiss,
+            title = { Text(stringResource(R.string.shike_startup_page)) },
+            text = {
+                Column {
+                    Text(stringResource(R.string.shike_startup_page_detail))
+                    ShikeStartupPage.entries.forEachIndexed { index, page ->
+                        RadioRow(stringResource(page.titleRes), selected = page == startupPage, first = index == 0,
+                            onClick = {
+                                onStartupPage(page)
+                                dismiss()
+                            })
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = dismiss) { Text(stringResource(R.string.cancel)) } },
+        )
     }
 }
 
@@ -659,3 +694,9 @@ private fun StatusSummary(check: Prerequisites.Check, onProblem: (Problem) -> Un
         }
     }
 }
+
+private val ShikeStartupPage.titleRes: Int
+    get() = when (this) {
+        ShikeStartupPage.TestWorkspace -> R.string.shike_startup_page_workspace
+        ShikeStartupPage.Chat -> R.string.shike_startup_page_chat
+    }

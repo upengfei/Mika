@@ -20,6 +20,11 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import java.time.LocalTime
 
+enum class ShikeStartupPage(val storedValue: String) {
+    TestWorkspace("test_workspace"),
+    Chat("chat"),
+}
+
 /** 功能开关。提速开关存成 [SpeedFlags.describe] 的格式,评测跑器可用参数覆盖。 */
 class FeatureFlags(private val prefs: SharedPreferences) {
     fun scheduledQuietHours(): ScheduledQuietHours {
@@ -38,6 +43,15 @@ class FeatureFlags(private val prefs: SharedPreferences) {
 
     fun setPersonalStart(on: Boolean) {
         prefs.edit().putBoolean(PERSONAL_START, on).apply()
+    }
+
+    fun shikeStartupPage(): ShikeStartupPage {
+        val stored = prefs.getString(SHIKE_STARTUP_PAGE, null)
+        return ShikeStartupPage.entries.firstOrNull { it.storedValue == stored } ?: ShikeStartupPage.TestWorkspace
+    }
+
+    fun setShikeStartupPage(page: ShikeStartupPage) {
+        prefs.edit().putString(SHIKE_STARTUP_PAGE, page.storedValue).apply()
     }
 
     /** 还没做过的默认值升级(见 [SPEED_UPGRADES])各做一次;升级之后用户手动关掉就保持关闭。 */
@@ -418,6 +432,7 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         private const val PROACTIVE = "proactive"
         private const val THEME_MODE = "theme_mode"
         private const val PERSONAL_START = "personal_start"
+        private const val SHIKE_STARTUP_PAGE = "shike_startup_page"
         private const val THEME_ACCENT = "theme_accent"
         private const val SKIN_VERSION = "skin_version"
         private const val SKIN_SCRIM = "skin_scrim"
