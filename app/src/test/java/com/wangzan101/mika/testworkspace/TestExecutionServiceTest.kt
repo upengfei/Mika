@@ -27,7 +27,7 @@ class TestExecutionServiceTest {
             targetApp = environment.appPackage, modelPolicy = TestModelPolicy("fixed", "p1"))
         var goal = ""
         val service = TestExecutionService { text, _ -> goal = text }
-        val original = service.start(contract, mode = TestRunMode.Exploration) {
+        val original = service.start(contract, mode = TestRunMode.Exploration, explorationStepLimit = 75) {
             repository.recordExploration(TestCaseRepository.DEFAULT_PROJECT, contract, it, environment)
         }
         val originalSnapshot = requireNotNull(repository.execution(original.executionId))
@@ -40,7 +40,22 @@ class TestExecutionServiceTest {
         assertTrue(parseTestRunIdentity(goal)?.matches(snapshot) == true)
         assertEquals(originalSnapshot.contract, snapshot.contract)
         assertEquals(TestRunMode.Exploration, snapshot.mode)
+        assertEquals(75, snapshot.explorationStepLimit)
         assertEquals(originalSnapshot, repository.execution(original.executionId))
+    }
+
+    @Test fun explorationDefaultsTo50AndRejectsOutOfRangeLimits() {
+        var dispatches = 0
+        val service = TestExecutionService { _, _ -> dispatches++ }
+        val contract = TestTaskContract(id = "explore-login", command = "检查登录",
+            targetApp = "com.example.target", modelPolicy = TestModelPolicy("fixed", "p1"))
+
+        assertEquals(50, service.start(contract, mode = TestRunMode.Exploration).explorationStepLimit)
+        for (limit in listOf(0, 501)) {
+            val result = runCatching { service.start(contract, mode = TestRunMode.Exploration, explorationStepLimit = limit) }
+            assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+        }
+        assertEquals(1, dispatches)
     }
 
     @Test fun testChatShowsChineseStepsAndHidesIdentifiersAndInlineCredentials() {

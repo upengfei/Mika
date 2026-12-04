@@ -56,6 +56,7 @@ internal fun WorkspaceReport(
                 style = MikaType.Caption, color = MikaTheme.colors.ink3,
             )
             Text("执行步数  ${run.steps}", style = MikaType.Caption, color = MikaTheme.colors.ink3)
+            run.stepLimit?.let { Text("步数上限  $it", style = MikaType.Caption, color = MikaTheme.colors.ink3) }
             run.answerOrReason?.takeIf(String::isNotBlank)?.let { original ->
                 if (TestReportCopy.isChinese(original)) {
                     Text(displayTestText(original), style = MikaType.Body, color = MikaTheme.colors.ink2)

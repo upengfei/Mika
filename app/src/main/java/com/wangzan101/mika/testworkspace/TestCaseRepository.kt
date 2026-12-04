@@ -58,6 +58,7 @@ data class TestCaseExecutionSnapshot(
     val environment: TestRunEnvironment? = null,
     val mode: TestRunMode? = null,
     val scheduledCase: ScheduledTestCase? = null,
+    val explorationStepLimit: Int? = null,
 )
 
 @Serializable
@@ -341,13 +342,14 @@ class TestCaseRepository(
 
     @Synchronized
     fun recordExecution(caseId: String, version: Int, executionId: String, startedAtMs: Long = clock(), environment: TestRunEnvironment? = null, mode: TestRunMode? = null,
-        scheduledCase: ScheduledTestCase? = null): TestCaseExecutionSnapshot {
+        scheduledCase: ScheduledTestCase? = null, explorationStepLimit: Int? = null): TestCaseExecutionSnapshot {
         require(database.executions.none { it.executionId == executionId }) { "execution id already exists" }
         val managedCase = requireNotNull(case(caseId)) { "case does not exist" }
         val revision = managedCase.revisions.firstOrNull { it.version == version }
             ?: error("case revision does not exist")
         val project = requireNotNull(project(managedCase.projectId)) { "case project does not exist" }
-        val snapshot = TestCaseExecutionSnapshot(executionId, caseId, revision.version, revision.contract, startedAtMs, project.id, project.name, environment, mode, scheduledCase)
+        val snapshot = TestCaseExecutionSnapshot(executionId, caseId, revision.version, revision.contract, startedAtMs,
+            project.id, project.name, environment, mode, scheduledCase, explorationStepLimit)
         database = database.copy(executions = database.executions + snapshot)
         persist()
         return snapshot
@@ -359,7 +361,7 @@ class TestCaseRepository(
         require(!project.archived) { "测试项目已归档" }
         require(database.executions.none { it.executionId == receipt.executionId })
         val snapshot = TestCaseExecutionSnapshot(receipt.executionId, contract.id, 1, contract, receipt.startedAtMs,
-            project.id, project.name, environment, TestRunMode.Exploration)
+            project.id, project.name, environment, TestRunMode.Exploration, explorationStepLimit = receipt.explorationStepLimit)
         database = database.copy(executions = database.executions + snapshot)
         persist()
     }
@@ -368,7 +370,8 @@ class TestCaseRepository(
     internal fun recordRestart(source: TestCaseExecutionSnapshot, receipt: TestExecutionReceipt, environment: TestRunEnvironment) {
         require(database.executions.none { it.executionId == receipt.executionId })
         require(project(source.projectId)?.archived == false) { "测试项目不可用或已归档。" }
-        val snapshot = source.copy(executionId = receipt.executionId, startedAtMs = receipt.startedAtMs, environment = environment)
+        val snapshot = source.copy(executionId = receipt.executionId, startedAtMs = receipt.startedAtMs,
+            environment = environment, explorationStepLimit = receipt.explorationStepLimit)
         database = database.copy(executions = database.executions + snapshot)
         persist()
     }

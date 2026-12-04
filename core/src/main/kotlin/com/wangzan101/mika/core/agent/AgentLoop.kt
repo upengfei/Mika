@@ -431,7 +431,6 @@ class AgentLoop(
         tools.preload(task, priorTurns.lastOrNull()?.groups.orEmpty()).forEach { emit(RunEvent.State(now(), "tools_preloaded", it)) }
         var openGroups = tools.expanded
         val explorationTarget = extensions.explorationTarget(task)
-        val stepLimit = if (explorationTarget == null) maxSteps else minOf(maxSteps, 30)
         val batchSpec = BatchRunner.spec(tools.batchable()).takeIf { flags.batchSteps && explorationTarget == null }
         fun keep(s: ToolSpec): Boolean {
             val verb = tools.verb(s.name)
@@ -568,7 +567,7 @@ class AgentLoop(
             return TaskState.Failed(reason, FailKind.Guard)
         }
 
-        for (step in 1..stepLimit) {
+        for (step in 1..maxSteps) {
             appendSteers(history, inbox)
             if (maxSteps != Int.MAX_VALUE) TurnPolicy.beforeStep(TurnSnapshot(step, maxSteps))?.let { history += ctx.notice(it.source, it.text) }
             appendRuntimeState(history, place, labels, step)
@@ -852,7 +851,7 @@ class AgentLoop(
         }
         appendSteers(history, inbox)
         refreshOffer()
-        if (explorationTarget != null) return TaskState.Failed("探索已达到步数上限。", FailKind.StepLimit)
+        if (explorationTarget != null) return TaskState.Failed("AI 探索已达到本次设置的 $maxSteps 步上限。", FailKind.StepLimit)
         return finalTurn(task, history, specs, maxSteps + 1, labels, place, recorder, facts(), inbox)
     }
 

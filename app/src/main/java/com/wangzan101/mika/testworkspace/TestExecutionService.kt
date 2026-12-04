@@ -34,7 +34,11 @@ data class TestExecutionReceipt(
     val taskId: String,
     val taskSchemaVersion: Int,
     val startedAtMs: Long,
+    val explorationStepLimit: Int? = null,
 )
+
+internal const val DEFAULT_EXPLORATION_STEP_LIMIT = 50
+internal val EXPLORATION_STEP_LIMIT_RANGE = 1..500
 
 private val APP_PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+")
 
@@ -92,14 +96,20 @@ class TestExecutionService private constructor(
         caseId: String = contract.id,
         caseVersion: Int = 1,
         mode: TestRunMode? = null,
+        explorationStepLimit: Int? = null,
         onPrepared: (TestExecutionReceipt) -> Unit = {},
     ): TestExecutionReceipt {
         TestTaskContracts.requireValid(contract)
         if (mode == TestRunMode.Exploration) require(contract.targetApp?.let { APP_PACKAGE.matches(it) } == true) { "需要有效的测试 App 包名。" }
         require(caseVersion > 0) { "caseVersion must be positive" }
+        val limit = if (mode == TestRunMode.Exploration) {
+            (explorationStepLimit ?: DEFAULT_EXPLORATION_STEP_LIMIT).also {
+                require(it in EXPLORATION_STEP_LIMIT_RANGE) { "最大探索步数须为 1–500。" }
+            }
+        } else null
         val executionId = UUID.randomUUID().toString()
         val startedAtMs = clock()
-        val receipt = TestExecutionReceipt(executionId, contract.id, caseVersion, startedAtMs)
+        val receipt = TestExecutionReceipt(executionId, contract.id, caseVersion, startedAtMs, limit)
         val route = if (mode == TestRunMode.Exploration) null else routeLookup(caseId, caseVersion)
         onPrepared(receipt)
         startTask(goal(contract, caseId, caseVersion, executionId, route, mode), conversationId)
@@ -119,7 +129,7 @@ class TestExecutionService private constructor(
         conversationId: String?,
         onPrepared: (TestExecutionReceipt) -> Unit,
     ): TestExecutionReceipt = start(
-        source.contract, conversationId, source.caseId, source.caseVersion, source.mode, onPrepared,
+        source.contract, conversationId, source.caseId, source.caseVersion, source.mode, source.explorationStepLimit, onPrepared,
     )
 
     fun goal(contract: TestTaskContract, caseId: String = contract.id, caseVersion: Int = contract.schemaVersion, executionId: String = UUID.randomUUID().toString(), routeId: String? = null, mode: TestRunMode? = null): String = buildString {

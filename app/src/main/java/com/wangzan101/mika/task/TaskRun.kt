@@ -1112,7 +1112,7 @@ class TaskRun(
                         challengedSites = withContext(Dispatchers.IO) { registry.challengedSites() },
                     )
                 },
-                maxSteps = env.evalHooks.maxSteps ?: runSpec.stepBudget ?: AgentLoop.UNLIMITED_STEPS,
+                maxSteps = env.evalHooks.maxSteps ?: fastReplay?.explorationStepLimit ?: runSpec.stepBudget ?: AgentLoop.UNLIMITED_STEPS,
                 reviewFinalAnswer = false,
                 inputTimeoutMs = TaskService.INPUT_TIMEOUT_MS,
                 // 询问 / 自主:询问时只有花钱的一步先问(有确认关卡和 request_confirmation);自主时连付款也不问。

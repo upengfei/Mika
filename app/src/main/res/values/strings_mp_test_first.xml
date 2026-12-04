@@ -51,6 +51,8 @@
     <string name="mp_explore_retry_scan" translatable="false">重新扫描</string>
     <string name="mp_explore_target_unavailable" translatable="false">当前设备无法启动 %1$s，请选择其他应用。</string>
     <string name="mp_home_explore_goal" translatable="false">测试目标与停止条件</string>
+    <string name="mp_explore_step_limit" translatable="false">最大探索步数</string>
+    <string name="mp_explore_step_limit_hint" translatable="false">仅用于 AI 探索，填写 1–500 步</string>
     <string name="mp_home_start_exploration" translatable="false">开始探索</string>
     <string name="mp_explore_observation" translatable="false">AI 探索观察</string>
     <string name="mp_explore_watch" translatable="false">查看实时画面</string>

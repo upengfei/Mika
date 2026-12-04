@@ -17,6 +17,7 @@ class TestFastReplay(
     private val verify: suspend (TaskState.Succeeded) -> TaskState.Succeeded,
     private val authored: RouteChoice? = null,
     private val trustedMode: TestRunMode? = null,
+    internal val explorationStepLimit: Int? = null,
 ) : RunExtensions {
     var accepted: TaskState.Succeeded? = null
         private set

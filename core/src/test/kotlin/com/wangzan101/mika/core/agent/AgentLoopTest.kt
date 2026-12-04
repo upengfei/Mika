@@ -322,6 +322,21 @@ class AgentLoopTest {
         assertEquals(4, m.requests.size)
     }
 
+    @Test fun explorationUsesConfiguredStepLimitBeyond30() = runTest {
+        val limit = 50
+        val model = FakeModel(tools(call("wait", """{"seconds":0.2}""")), repeatLast = true)
+        val events = mutableListOf<RunEvent>()
+        val end = AgentLoop(model, toolDispatcher(FakeScreen()), "BASE", maxSteps = limit,
+            sink = object : RunSink { override fun event(e: RunEvent) { events += e } },
+            extensions = object : RunExtensions {
+                override fun explorationTarget(task: String) = "com.example.target"
+            }).run("探索测试应用")
+
+        assertEquals(limit, events.filterIsInstance<RunEvent.TaskStarted>().single().stepLimit)
+        assertEquals(limit, model.requests.size)
+        assertTrue(end is TaskState.Failed && end.kind == FailKind.StepLimit && "$limit" in end.reason)
+    }
+
     @Test fun tokenBudgetExhaustionEndsAsTokenLimitEvenDuringCloseout() = runTest {
         val raw = FakeModel(tools(call("wait", """{"seconds":0.2}""")).copy(usage = Usage(3, 2)), finish())
         val model = raw.metered(UsageSource("p", "P", "m", UsagePurpose.Main), sink = { _, _ -> })

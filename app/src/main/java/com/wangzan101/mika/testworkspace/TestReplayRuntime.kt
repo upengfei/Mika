@@ -53,6 +53,9 @@ object TestReplayRuntime {
         }
         return TestFastReplay(goal, contract.takeIf { exact }, bound?.id, bound,
             trustedMode = snapshot?.mode,
+            explorationStepLimit = if (snapshot?.mode == TestRunMode.Exploration) {
+                snapshot.explorationStepLimit?.takeIf { exact && it in EXPLORATION_STEP_LIMIT_RANGE } ?: DEFAULT_EXPLORATION_STEP_LIMIT
+            } else null,
             authored = authored,
             currentVersion = { pkg -> installedVersion(context, pkg) },
             verify = { end -> verify(context, goal, end, tools, sink, model, vision) as TaskState.Succeeded },

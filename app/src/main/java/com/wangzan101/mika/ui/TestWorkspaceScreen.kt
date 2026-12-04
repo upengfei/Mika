@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -37,6 +38,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -88,6 +90,8 @@ import com.wangzan101.mika.task.TaskCenterState
 import com.wangzan101.mika.task.TaskService
 import com.wangzan101.mika.takeover.TakeoverQueue
 import com.wangzan101.mika.testworkspace.explorationExecutionId
+import com.wangzan101.mika.testworkspace.DEFAULT_EXPLORATION_STEP_LIMIT
+import com.wangzan101.mika.testworkspace.EXPLORATION_STEP_LIMIT_RANGE
 
 private enum class TestWorkspaceSection { Projects, Suites, Cases, History, Reports }
 
@@ -211,6 +215,8 @@ fun TestWorkspaceScreen(
     var explorationOpen by rememberSaveable { mutableStateOf(false) }
     var explorationGoal by rememberSaveable { mutableStateOf("") }
     var explorationTarget by rememberSaveable { mutableStateOf("") }
+    var explorationFallbackTarget by rememberSaveable { mutableStateOf("") }
+    var explorationLimitInput by rememberSaveable { mutableStateOf(DEFAULT_EXPLORATION_STEP_LIMIT.toString()) }
     var explorationPickerOpen by rememberSaveable { mutableStateOf(false) }
     var explorationScan by remember { mutableStateOf(0) }
     var explorationApps by remember { mutableStateOf<Result<List<Pair<String, String>>>?>(null) }
@@ -247,15 +253,17 @@ fun TestWorkspaceScreen(
         error = null
     }
 
-    fun startRun(contract: TestTaskContract, case: ManagedTestCase?, version: Int, mode: TestRunMode) {
+    fun startRun(contract: TestTaskContract, case: ManagedTestCase?, version: Int, mode: TestRunMode, explorationStepLimit: Int? = null) {
         runCatching {
             val environment = TestRunEnvironment.read(context, contract.targetApp)
             require(environment.appVersion != null) { "请先安装指定的测试 App。" }
-            executor.start(contract, caseId = case?.id ?: contract.id, caseVersion = version, mode = mode) { receipt ->
+            executor.start(contract, caseId = case?.id ?: contract.id, caseVersion = version, mode = mode,
+                explorationStepLimit = explorationStepLimit) { receipt ->
                 if (case == null) {
                     repository.recordExploration(selectedProjectId, contract, receipt, environment)
                 } else {
-                    repository.recordExecution(case.id, version, receipt.executionId, receipt.startedAtMs, environment, mode)
+                    repository.recordExecution(case.id, version, receipt.executionId, receipt.startedAtMs, environment, mode,
+                        explorationStepLimit = receipt.explorationStepLimit)
                 }
             }
         }.onSuccess { receipt ->
@@ -271,9 +279,11 @@ fun TestWorkspaceScreen(
         }.onFailure { error = it.message ?: "无法开始测试" }
     }
 
-    fun openExploration(goal: String = "", target: String? = selectedProject?.targetApp) {
+    fun openExploration(goal: String = "", target: String? = null) {
         explorationGoal = goal
-        explorationTarget = target.orEmpty()
+        explorationTarget = target ?: TestWorkspacePreferences.lastExplorationApp(context).orEmpty()
+        explorationFallbackTarget = if (target == null) selectedProject?.targetApp.orEmpty() else ""
+        explorationLimitInput = DEFAULT_EXPLORATION_STEP_LIMIT.toString()
         explorationApps = null
         explorationPickerOpen = false
         error = null
@@ -822,6 +832,8 @@ fun TestWorkspaceScreen(
     pendingRevision?.let { (record, revision) ->
         val contract = revision.contract
         val environment = TestRunEnvironment.read(context, contract.targetApp)
+        var limitInput by rememberSaveable(record.id, revision.version) { mutableStateOf(DEFAULT_EXPLORATION_STEP_LIMIT.toString()) }
+        val explorationLimit = limitInput.toIntOrNull()?.takeIf { it in EXPLORATION_STEP_LIMIT_RANGE }
         AlertDialog(
             onDismissRequest = { pendingRevision = null },
             title = { Text("运行 ${contract.name} · v${revision.version}") },
@@ -833,6 +845,7 @@ fun TestWorkspaceScreen(
                     Text(if (phoneReady) "手机操作已就绪" else "手机操作未就绪")
                     if (!modelReady) TextButton(onClick = { pendingRevision = null; onModels() }) { Text(stringResource(R.string.mp_home_model_setup)) }
                     if (contract.assertions.isNotEmpty()) Text("断言  " + contract.assertions.joinToString("、") { it.description })
+                    ExplorationStepLimitField(limitInput, { limitInput = it }, explorationLimit != null)
                     error?.let { Text(it, color = MikaTheme.colors.bad) }
                 }
             },
@@ -842,19 +855,24 @@ fun TestWorkspaceScreen(
                 }) { Text(stringResource(R.string.mp_home_fixed_run)) }
             },
             dismissButton = {
-                TextButton(enabled = phoneReady && modelReady && environment.appVersion != null && !runActive, onClick = {
-                    startRun(contract, record, revision.version, TestRunMode.Exploration)
+                TextButton(enabled = phoneReady && modelReady && environment.appVersion != null && !runActive && explorationLimit != null, onClick = {
+                    startRun(contract, record, revision.version, TestRunMode.Exploration, explorationLimit)
                 }) { Text(stringResource(R.string.mp_home_ai_run)) }
             },
         )
     }
 
+    val installedExplorationApps = explorationApps?.getOrNull().orEmpty()
+    val selectedExplorationApp = installedExplorationApps.firstOrNull { it.first == explorationTarget }
+        ?: installedExplorationApps.firstOrNull { it.first == explorationFallbackTarget }
     if (explorationOpen && explorationPickerOpen) {
         ExplorationAppPicker(
             installedApps = explorationApps,
-            selectedPackage = explorationTarget,
+            selectedPackage = selectedExplorationApp?.first.orEmpty(),
             onSelect = { packageName ->
                 explorationTarget = packageName
+                explorationFallbackTarget = ""
+                TestWorkspacePreferences.setLastExplorationApp(context, packageName)
                 explorationPickerOpen = false
                 error = null
             },
@@ -862,7 +880,8 @@ fun TestWorkspaceScreen(
             onDismiss = { explorationPickerOpen = false },
         )
     } else if (explorationOpen) {
-        val selectedApp = explorationApps?.getOrNull()?.firstOrNull { it.first == explorationTarget }
+        val selectedApp = selectedExplorationApp
+        val explorationLimit = explorationLimitInput.toIntOrNull()?.takeIf { it in EXPLORATION_STEP_LIMIT_RANGE }
         AlertDialog(
             onDismissRequest = { explorationOpen = false },
             title = { Text(stringResource(R.string.mp_home_explore)) },
@@ -878,20 +897,21 @@ fun TestWorkspaceScreen(
                         Text(stringResource(R.string.mp_explore_target_unavailable, explorationTarget), color = MikaTheme.colors.warn)
                     }
                     OutlinedTextField(explorationGoal, { explorationGoal = it }, label = { Text(stringResource(R.string.mp_home_explore_goal)) }, minLines = 3)
+                    ExplorationStepLimitField(explorationLimitInput, { explorationLimitInput = it }, explorationLimit != null)
                     if (!phoneReady) TextButton(onClick = { explorationOpen = false; onPhoneSetup() }) { Text(stringResource(R.string.mp_home_phone_setup)) }
                     if (!modelReady) TextButton(onClick = { explorationOpen = false; onModels() }) { Text(stringResource(R.string.mp_home_model_setup)) }
                     error?.let { Text(it, color = MikaTheme.colors.bad) }
                 }
             },
             confirmButton = {
-                TextButton(enabled = phoneReady && modelReady && !runActive && explorationGoal.isNotBlank() && selectedApp != null, onClick = {
+                TextButton(enabled = phoneReady && modelReady && !runActive && explorationGoal.isNotBlank() && selectedApp != null && explorationLimit != null, onClick = {
                     val packageName = selectedApp?.first ?: return@TextButton
                     val id = "explore-${UUID.randomUUID()}"
                     val contract = TestTaskContract(
                         id = id, name = explorationGoal.trim().take(80), command = explorationGoal.trim(),
                         targetApp = packageName, modelPolicy = TestModelPolicy("mika-current", "mp-explore-v1"),
                     )
-                    startRun(contract, null, 1, TestRunMode.Exploration)
+                    startRun(contract, null, 1, TestRunMode.Exploration, explorationLimit)
                 }) { Text(stringResource(R.string.mp_home_start_exploration)) }
             },
             dismissButton = { TextButton(onClick = { explorationOpen = false }) { Text("取消") } },
@@ -1253,9 +1273,32 @@ fun TestWorkspaceScreen(
     }
 }
 
+@Composable
+private fun ExplorationStepLimitField(value: String, onChange: (String) -> Unit, valid: Boolean) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        modifier = Modifier.fillMaxWidth(),
+        label = { Text(stringResource(R.string.mp_explore_step_limit)) },
+        supportingText = { Text(stringResource(R.string.mp_explore_step_limit_hint)) },
+        isError = !valid,
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+    )
+}
+
 object TestWorkspacePreferences {
     private const val FILE = "test-workspace-preferences"
     private const val CHAT_RECOMMENDATIONS = "chat-recommendations"
+    private const val LAST_EXPLORATION_APP = "last-exploration-app"
+
+    fun lastExplorationApp(context: Context): String? = context.applicationContext
+        .getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(LAST_EXPLORATION_APP, null)
+
+    fun setLastExplorationApp(context: Context, packageName: String) {
+        context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString(LAST_EXPLORATION_APP, packageName).apply()
+    }
 
     fun chatRecommendations(context: Context): Boolean = context.applicationContext
         .getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean(CHAT_RECOMMENDATIONS, true)
