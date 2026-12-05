@@ -10,12 +10,19 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import java.io.File
 import com.wangzan101.mika.core.assembly.knownTools
 import com.wangzan101.mika.ui.components.TileTone
 
 enum class TagTone { Ok, Warn, Bad }
+
+private fun RunEvent.ToolResult.isLegacyBeforeScreenshot(): Boolean {
+    val result = runCatching { Json.parseToJsonElement(resultJson) as? JsonObject }.getOrNull() ?: return false
+    return (result["executed"] as? JsonPrimitive)?.booleanOrNull == true &&
+        (result["error"] as? JsonPrimitive)?.contentOrNull == com.wangzan101.mika.core.access.AppAccessDenied.TEST_TAP_UNVERIFIED
+}
 
 /** 时间线上的标签:守卫、核查、确认、接管、障碍的结论。 */
 data class Tag(val text: String, val tone: TagTone)
@@ -53,6 +60,7 @@ data class TimelineStep(
     val screenshotId: Int?,
     val activities: List<TimelineActivity> = emptyList(),
     val timing: StepTiming = StepTiming(),
+    val screenshotBeforeAction: Boolean = false,
 )
 
 data class TimelineHeader(
@@ -149,6 +157,8 @@ class RunTimelineViewModel(
             val modelTimes = mutableMapOf<Int, Long>()
             val retryTimes = mutableMapOf<Int, Long>()
             val toolTimes = mutableMapOf<Int, MutableList<RunEvent.ToolResult>>()
+            val beforeScreens = events.filterIsInstance<RunEvent.ActionVerification>()
+                .mapNotNull { check -> check.beforeScreenshotId?.let { check.step to it } }.toSet()
             var current: Int? = null
             fun at(step: Int) = rows.getOrPut(step) { TimelineStep(step, "", null, null, null, emptyList(), null) }.also { current = step }
             fun tag(t: Tag) { current?.let { s -> rows[s] = rows.getValue(s).let { it.copy(tags = it.tags + t) } } }
@@ -206,6 +216,9 @@ class RunTimelineViewModel(
                 val measured = (outer.ifEmpty { results.filter { it.durationMs > 0 } }).sumOf { it.durationMs }
                 row.copy(
                     said = clipSaid(row.said),
+                    screenshotBeforeAction = row.screenshotId?.let { id ->
+                        (row.step to id) in beforeScreens || results.any { it.screenshotId == id && it.isLegacyBeforeScreenshot() }
+                    } == true,
                     timing = StepTiming(modelTimes[row.step], measured.takeIf { it > 0 }, retryTimes[row.step] ?: 0),
                 )
             }

@@ -103,6 +103,13 @@ sealed interface RunEvent {
         val callId: String? = null,
     ) : RunEvent
 
+    /** 操作后的只读核查。error 为空仅表示目标窗口已核实。 */
+    @Serializable @SerialName("action_verification")
+    data class ActionVerification(
+        override val atMs: Long, val step: Int, val callId: String, val durationMs: Long?,
+        val error: String? = null, val beforeScreenshotId: Int? = null,
+    ) : RunEvent
+
     /** 回放路线走到第 [step]/[total] 步;[matched] 为 false 表示在此交还给模型。 */
     @Serializable @SerialName("replay")
     data class Replay(override val atMs: Long, val routeId: String, val step: Int, val total: Int, val matched: Boolean, val detail: String, val screenshotId: Int? = null) : RunEvent

@@ -60,6 +60,17 @@ class RunTimelineViewModelTest {
         assertFalse("别的任务在跑不算这一次", other.header.running)
     }
 
+    @Test fun labelsOnlyTheDisplayedBeforeActionScreenshot() {
+        val back = RunEvent.ToolResult(1, 1, "phone_back", """{"ok":true}""", null, 34, callId = "back")
+        val check = RunEvent.ActionVerification(2, 1, "back", 31_705, "app_access_test_target_timeout", 34)
+        val legacy = RunEvent.ToolResult(3, 2, "phone_tap",
+            """{"ok":false,"error":"app_access_test_tap_unverified","executed":true}""", null, 35)
+        val latest = RunEvent.ToolResult(4, 3, "phone_observe", """{"ok":true}""", null, 36)
+        val rows = RunTimelineViewModel.steps(listOf(back, check, legacy, latest))
+        assertEquals(listOf(true, true, false), rows.map { it.screenshotBeforeAction })
+        assertFalse(RunTimelineViewModel.steps(listOf(back.copy(screenshotId = 33), check)).single().screenshotBeforeAction)
+    }
+
     @Test fun usedMemoryAppearsInProcessHeader() {
         val id = run("总结") { event(RunEvent.MemoryUsed(clock, listOf("m1", "m2"))) }
         val ui = RunTimelineViewModel(store, id, resolveMemory = { ids -> ids.map { "记忆 $it" } }).load() as TimelineUi.Ready

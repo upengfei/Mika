@@ -88,23 +88,27 @@ class ActionExecutor(
         }
         // 之后的关卡、判定都按这次调用的那块屏(到这次调用结束)
         tools.aim(call.name, args)
-        val tap = TestTapReceipt().takeIf { verb == Verb.Tap }
+        val receipt = TestTapReceipt().takeIf { verb == Verb.Tap || verb == Verb.Back }
+        val unverifiedCode = if (verb == Verb.Back) AppAccessDenied.TEST_ACTION_UNVERIFIED else AppAccessDenied.TEST_TAP_UNVERIFIED
         val started = recorder.now()
         try {
-            return if (tap == null) aimed(call, origin, followUp, reads, args, offScreen, verb)
-            else withContext(tap) { aimed(call, origin, followUp, reads, args, offScreen, verb) }
+            return if (receipt == null) aimed(call, origin, followUp, reads, args, offScreen, verb)
+            else withContext(receipt) { aimed(call, origin, followUp, reads, args, offScreen, verb) }
         } catch (e: AppAccessDenied) {
-            if (e.code == AppAccessDenied.TEST_TAP_UNVERIFIED) throw e
-            if (tap?.sent == true) {
-                val stopped = AppAccessDenied(AppAccessDenied.TEST_TAP_UNVERIFIED, e.packageName)
+            if (e.code == AppAccessDenied.TEST_TAP_UNVERIFIED || e.code == AppAccessDenied.TEST_ACTION_UNVERIFIED) throw e
+            if (receipt?.sent == true) {
+                val stopped = AppAccessDenied(unverifiedCode, e.packageName)
                 val content = buildJsonObject {
                     put("ok", false); put("error", stopped.code); put("message", stopped.message)
                     put("executed", true); put("retryable", false); put("verificationError", e.code)
                 }
                 if (origin.policy.recordsRefusal) followUp.refused(content)
-                val shot = tap.beforeFrame?.let(recorder::saveFrame)
+                val shot = receipt.beforeFrame?.let(recorder::saveFrame)
                 recorder.result(origin.step, call.name, verb, content, content, null, shot,
                     recorder.now() - started, origin.policy.source, call.id)
+                if (verb == Verb.Back) {
+                    recorder.event(RunEvent.ActionVerification(recorder.now(), origin.step, call.id, null, e.code, shot))
+                }
                 // Stop the run, including batch and replay paths that can otherwise fall back to the model.
                 throw stopped
             }

@@ -46,6 +46,7 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
         "app_access_test_scope" -> "操作超出指定测试 App，或当前页面无法归属到指定 App。"
         TEST_TARGET_TIMEOUT -> "等待目标测试 App 超时，已重新核查一次。"
         TEST_TAP_UNVERIFIED -> "点击已发送，后续结果未核实。请查看目标应用当前页面。"
+        TEST_ACTION_UNVERIFIED -> "操作已发送，后续目标窗口未能核实。"
         "app_access_protected" ->
             "This is an authorization or screen-sharing interface that only the user may operate. Stop and ask the user to handle this step. Do not tap or type here."
         "app_access_unavailable" ->
@@ -57,6 +58,7 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
     companion object {
         const val TEST_TARGET_TIMEOUT = "app_access_test_target_timeout"
         const val TEST_TAP_UNVERIFIED = "app_access_test_tap_unverified"
+        const val TEST_ACTION_UNVERIFIED = "app_access_test_action_unverified"
 
         /** 应用访问拒绝不是普通操作失败:要交给模型,不能当成任务异常。 */
         fun isAppAccessCode(code: String): Boolean = code == "app_blocked" || code.startsWith("app_access_")

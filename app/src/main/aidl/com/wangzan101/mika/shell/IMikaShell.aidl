@@ -143,6 +143,8 @@ interface IMikaShell {
     Bundle searchFiles(String path, String name, String extension, long modifiedAfter, long modifiedBefore, int maxDepth, int maxEntries, int timeoutMs) = 59;
     // Replace the device-file bridge policy. Empty roots deny all access; protocol and revision are separate.
     Bundle setDeviceFilePolicy(int protocol, String session, long revision, in String[] roots, in boolean[] recursive) = 60;
+    // 核对指定虚拟屏最上面的任务和它的顶部 Activity，读取失败时返回 false。
+    boolean isTopTestTask(int displayId, int taskId, int userId, String packageName) = 61;
 
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;

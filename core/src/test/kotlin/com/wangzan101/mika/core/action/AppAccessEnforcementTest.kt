@@ -30,6 +30,10 @@ class AppAccessEnforcementTest {
         assertUnverifiedTap(Part.ToolCall("login", "phone_tap", """{"x":100,"y":100}"""))
     }
 
+    @Test fun backIsNotRepeatedWhenTheWindowCannotBeVerified() = runTest {
+        assertUnverifiedTap(Part.ToolCall("back", "phone_back", "{}"), tool = "phone_back")
+    }
+
     @Test fun batchStopsAfterAnUnverifiedTapAndRecordsItsParentResult() = runTest {
         val args = """{"steps":[{"tool":"phone_tap","args":{"x":100,"y":100}},{"tool":"phone_tap","args":{"x":100,"y":100}}]}"""
         val results = assertUnverifiedTap(Part.ToolCall("batch", "do_steps", args))
@@ -38,7 +42,7 @@ class AppAccessEnforcementTest {
         assertTrue(parent.resultJson.contains("app_access_test_tap_unverified"))
     }
 
-    private suspend fun TestScope.assertUnverifiedTap(call: Part.ToolCall): List<RunEvent.ToolResult> {
+    private suspend fun TestScope.assertUnverifiedTap(call: Part.ToolCall, tool: String = "phone_tap"): List<RunEvent.ToolResult> {
         val target = "com.example.target"
         val fixture = FakeScreen()
         val before = byteArrayOf(1, 2, 3)
@@ -50,6 +54,10 @@ class AppAccessEnforcementTest {
             override suspend fun screenshotPng(): ByteArray {
                 check(taps == 0) { "cannot capture an unverified window" }
                 return before
+            }
+            override suspend fun back(): ActionResult {
+                taps++
+                return ActionResult.Ok(changed = true)
             }
             override suspend fun tapXY(x: Int, y: Int): ActionResult {
                 taps++
@@ -77,13 +85,19 @@ class AppAccessEnforcementTest {
             .run("点击登录后确认工作台")
 
         assertTrue("$end", end is TaskState.Failed)
-        assertTrue((end as TaskState.Failed).reason.contains("点击已发送"))
+        val sentMessage = if (tool == "phone_back") "操作已发送" else "点击已发送"
+        assertTrue((end as TaskState.Failed).reason.contains(sentMessage))
         assertEquals(1, taps)
         assertEquals(1, calls)
         val results = events.filterIsInstance<RunEvent.ToolResult>()
-        val tap = results.single { it.tool == "phone_tap" }
+        val tap = results.single { it.tool == tool }
         assertTrue(tap.resultJson.contains("\"executed\":true"))
-        assertTrue(tap.resultJson.contains("app_access_test_tap_unverified"))
+        if (tool == "phone_back") {
+            assertTrue(tap.resultJson.contains(AppAccessDenied.TEST_ACTION_UNVERIFIED))
+            val check = events.filterIsInstance<RunEvent.ActionVerification>().single()
+            assertEquals(AppAccessDenied.TEST_TARGET_TIMEOUT, check.error)
+            assertEquals(tap.screenshotId, check.beforeScreenshotId)
+        } else assertTrue(tap.resultJson.contains(AppAccessDenied.TEST_TAP_UNVERIFIED))
         assertArrayEquals(before, screenshots[tap.screenshotId])
         assertEquals("failed", events.filterIsInstance<RunEvent.TaskEnded>().single().outcome)
         return results

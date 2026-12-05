@@ -825,6 +825,8 @@ class TaskRun(
                 protectedUi = { appAccess.sensitiveUi }, ownPackage = service.packageName,
                 windowToken = { ScreenAccessibility.windowGeneration() },
                 onlyPackage = authorizedTestTarget,
+                testWindows = { phone?.screen?.testAppWindows().orEmpty() },
+                topTestTaskMatches = { phone?.screen?.topTestTaskMatches() == true },
                 onTargetWait = { progress ->
                     val current = _state.value as? TaskState.Running
                     if (progress != null && current != null) {

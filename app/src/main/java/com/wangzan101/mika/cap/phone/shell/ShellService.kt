@@ -720,6 +720,17 @@ class ShellService(
         null
     }
 
+    override fun isTopTestTask(displayId: Int, taskId: Int, userId: Int, packageName: String): Boolean = try {
+        ownDisplay(displayId) && tasksOn(displayId).firstOrNull()?.let { task ->
+            TASK_INFO.getField("taskId").getInt(task) == taskId &&
+                TASK_INFO.getField("userId").getInt(task) == userId &&
+                (TASK_INFO.getField("topActivity").get(task) as? ComponentName)?.packageName == packageName
+        } == true
+    } catch (e: Exception) {
+        Log.w(TAG, "isTopTestTask failed", e)
+        false
+    }
+
     /**
      * IActivityTaskManager.moveRootTaskToDisplay(taskId, displayId),即 `am display move-stack` 背后的调用。
      * 真机(安卓 14)手动验证:任务在虚拟屏与主屏之间双向都能挪。Mika 启动的任务都是根任务。

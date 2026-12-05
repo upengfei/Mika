@@ -29,6 +29,8 @@ class AppAccessScreenPort(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val onlyPackage: String? = null,
     private val onTargetWait: (RunProgress.WaitingForTarget?) -> Unit = {},
+    private val testWindows: (suspend () -> List<AppWindowOwner>)? = null,
+    private val topTestTaskMatches: suspend () -> Boolean = { false },
 ) : ScreenPort {
     /** 上一次核对通过时的窗口计数、名单版本、是否在保护 Mika 自己的界面、时刻。 */
     private class Verified(val token: Long, val revision: Long, val guarded: Boolean, val at: Long)
@@ -37,7 +39,7 @@ class AppAccessScreenPort(
 
     override suspend fun checkAppAccess() {
         if (onlyPackage != null) {
-            awaitTestTarget { if (testTargetPresent(packages())) Unit else null }
+            awaitTestTarget { if (testTargetPresent(testPackages())) Unit else null }
         } else {
             checkOrdinaryAccess()
         }
@@ -47,7 +49,7 @@ class AppAccessScreenPort(
     suspend fun checkAppAccessNow() {
         if (onlyPackage == null) {
             checkOrdinaryAccess()
-        } else if (!testTargetPresent(packages())) {
+        } else if (!testTargetPresent(testPackages())) {
             throw AppAccessDenied("app_access_test_scope", null)
         }
     }
@@ -100,6 +102,25 @@ class AppAccessScreenPort(
         return found.isNotEmpty() && found.all { it == target }
     }
 
+    private suspend fun testPackages(): List<String?> {
+        val token = windowToken?.invoke()
+        val probe = testWindows ?: return packages()
+        return testPackages(probe(), token)
+    }
+
+    private suspend fun testPackages(windows: List<AppWindowOwner>, token: Long?): List<String?> {
+        val owners = windows.map { it.packageName }
+        if (owners.any { !it.isNullOrBlank() && it != onlyPackage }) return owners
+        if (windows.none { it.foreground && it.packageName == onlyPackage }) return emptyList()
+        // Only an unowned, inactive companion window can be ignored. Require both sources
+        // to agree on the target and discard the result if windows changed during the check.
+        val canIgnore = owners.any { it.isNullOrBlank() } &&
+            windows.none { it.foreground && it.packageName.isNullOrBlank() }
+        return if (canIgnore && topTestTaskMatches() && windowToken?.invoke() == token) {
+            owners.filterNot { it.isNullOrBlank() }
+        } else owners
+    }
+
     /** 只重试识别窗口。探针读不到归属时才开始计时，识别出其他包会立即退出。 */
     private suspend fun <T : Any> awaitTestTarget(probe: suspend () -> T?): T {
         probe()?.let { return it }
@@ -132,10 +153,13 @@ class AppAccessScreenPort(
     /** 读一屏:读到的就带着窗口归属,读完拿它核对;端口不给窗口时退回问窗口。 */
     private suspend fun observed(read: suspend () -> ScreenSnapshot): ScreenSnapshot {
         if (onlyPackage != null) return awaitTestTarget {
-            if (!testTargetPresent(packages())) null
+            if (!testTargetPresent(testPackages())) null
             else {
+                val token = windowToken?.invoke()
                 val snap = read()
-                val found = snap.accessPackages() ?: listOfNotNull(snap.packageName).ifEmpty { packages() }
+                val windows = snap.windows.filter { it.type == "application" }.map { it.owner() }
+                val found = if (windows.isNotEmpty()) testPackages(windows, token)
+                    else snap.accessPackages() ?: listOfNotNull(snap.packageName).ifEmpty { testPackages() }
                 snap.takeIf { testTargetPresent(found) && it.packageName == onlyPackage }
             }
         }
@@ -167,10 +191,10 @@ class AppAccessScreenPort(
     private suspend fun <T> checkedRead(read: suspend () -> T): T {
         if (onlyPackage == null) return checked(read)
         return awaitTestTarget {
-            if (!testTargetPresent(packages())) null
+            if (!testTargetPresent(testPackages())) null
             else {
                 val value = read()
-                if (testTargetPresent(packages())) Unit to value else null
+                if (testTargetPresent(testPackages())) Unit to value else null
             }
         }.second
     }
@@ -202,7 +226,7 @@ class AppAccessScreenPort(
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = checked { inner.swipe(x1, y1, x2, y2, durationMs) }
     override suspend fun idleScroll(fraction: Double) = checked { inner.idleScroll(fraction) }
     override suspend fun gesture(paths: List<List<Pair<Int, Int>>>, durationMs: Long) = checked { inner.gesture(paths, durationMs) }
-    override suspend fun back() = checked { inner.back() }
+    override suspend fun back() = checkedTap { inner.back() }
     override suspend fun pressKey(keyCode: Int) = checked { inner.pressKey(keyCode) }
     override suspend fun setWheel(ref: String, snapshotId: String, value: String) = checked { inner.setWheel(ref, snapshotId, value) }
 
@@ -264,6 +288,10 @@ class AppAccessScreenPort(
         const val CHECK_TTL_MS = 1_000L
     }
 }
+
+data class AppWindowOwner(val packageName: String?, val foreground: Boolean)
+
+internal fun UiWindowTree.owner() = AppWindowOwner(packageName, active || focused)
 
 /**
  * 这一屏里各 App 窗口的归属,规则同端口的窗口探针:有 App 窗口就是它们的包名(读不到根节点的为 null);

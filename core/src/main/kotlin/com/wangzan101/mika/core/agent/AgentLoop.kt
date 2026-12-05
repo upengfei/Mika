@@ -336,7 +336,7 @@ class AgentLoop(
             if (!cancelRequested) throw e
             TaskState.Cancelled
         } catch (e: AppAccessDenied) {
-            if (e.code != AppAccessDenied.TEST_TAP_UNVERIFIED) throw e
+            if (e.code != AppAccessDenied.TEST_TAP_UNVERIFIED && e.code != AppAccessDenied.TEST_ACTION_UNVERIFIED) throw e
             TaskState.Failed(requireNotNull(e.message), FailKind.Environment)
         } finally {
             job = null
@@ -1007,7 +1007,7 @@ class AgentLoop(
             try {
                 runner.run(steps, first.id, step)
             } catch (e: AppAccessDenied) {
-                if (e.code == AppAccessDenied.TEST_TAP_UNVERIFIED) {
+                if (e.code == AppAccessDenied.TEST_TAP_UNVERIFIED || e.code == AppAccessDenied.TEST_ACTION_UNVERIFIED) {
                     recordReply(BatchRunner.redactArgs(first.argsJson))
                     val content = buildJsonObject { put("ok", false); put("error", e.code); put("message", e.message) }
                     emit(RunEvent.ToolResult(now(), step, first.name, content.toString(), null, null, now() - started,

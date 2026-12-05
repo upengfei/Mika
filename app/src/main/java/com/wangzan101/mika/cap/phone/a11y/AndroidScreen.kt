@@ -169,9 +169,29 @@ class AndroidScreen(
      */
     suspend fun accessPackages(): List<String?> = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext emptyList()
-        val packages = windows().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-            .map { it.root?.packageName?.toString() }
+        val packages = applicationWindows().map { it.root?.packageName?.toString() }
         packages.ifEmpty { listOfNotNull(foregroundTaskPackage()) }
+    }
+
+    internal suspend fun testAppWindows(): List<com.wangzan101.mika.core.uistate.AppWindowOwner> = withContext(Dispatchers.IO) {
+        if (!hasDisplay) return@withContext emptyList()
+        applicationWindows().map { window ->
+            com.wangzan101.mika.core.uistate.AppWindowOwner(window.root?.packageName?.toString(), window.isActive || window.isFocused)
+        }
+    }
+
+    private fun applicationWindows() = windows().filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+
+    internal suspend fun topTestTaskMatches(): Boolean = withContext(Dispatchers.IO) {
+        val tracked = target.value ?: return@withContext false
+        if (tracked.packageName != testLaunchTarget || tracked.taskId < 0 || tracked.userId < 0 || !hasDisplay || handedOver()) {
+            return@withContext false
+        }
+        try {
+            shell.isTopTestTask(displayId, tracked.taskId, tracked.userId, tracked.packageName)
+        } catch (_: android.os.RemoteException) {
+            false
+        }
     }
 
     private fun read() = ScreenReader.read(windows(), screenWidth, screenHeight)
@@ -548,7 +568,7 @@ class AndroidScreen(
 
     override suspend fun back(): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
-        verified { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
+        verified(onSent = { recordTestTapDispatch() }) { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
     }
 
     override suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.IO) {

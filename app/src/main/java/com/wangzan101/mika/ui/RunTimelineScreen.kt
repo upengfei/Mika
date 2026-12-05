@@ -289,8 +289,11 @@ private fun TimelineRow(s: TimelineStep, first: Boolean, last: Boolean, vm: RunT
                 }
             }
             if (shot != null) {
+                val toggleLabel = if (s.screenshotBeforeAction) {
+                    if (open) R.string.mp_timeline_hide_before_screen else R.string.mp_timeline_show_before_screen
+                } else if (open) R.string.timeline_hide_screen else R.string.timeline_show_screen
                 Text(
-                    if (open) stringResource(R.string.timeline_hide_screen) else stringResource(R.string.timeline_show_screen), Modifier.padding(top = 6.dp),
+                    stringResource(toggleLabel), Modifier.padding(top = 6.dp),
                     style = MikaType.Label, color = c.accent,
                 )
                 if (open) Shot(vm, shot, s.step)

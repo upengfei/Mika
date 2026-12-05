@@ -148,6 +148,62 @@ class AppAccessScreenPortTest {
         assertEquals(listOf(RunProgress.WaitingForTarget(15, false), null), progress)
     }
 
+    @Test fun backAndReadAcceptTargetWithAnUnownedInactiveWindowWhenTopTaskMatches() = runTest {
+        var backs = 0
+        val target = UiWindowTree(1, "application", 0, null, "target", true, true, emptyList())
+        val overlay = UiWindowTree(2, "application", 1, null, null, false, false, emptyList())
+        val inner = object : ScreenPort by FakeScreen() {
+            override suspend fun back(): ActionResult {
+                backs++
+                return ActionResult.Ok()
+            }
+            override suspend fun peek() = withWindows("target").copy(windows = listOf(overlay, target))
+        }
+        val screen = AppAccessScreenPort(inner, AppAccessPolicy.ALLOW, onlyPackage = "target",
+            packages = { if (backs == 0) listOf("target") else listOf(null, "target") },
+            testWindows = { if (backs == 0) listOf(target.owner()) else listOf(overlay.owner(), target.owner()) },
+            topTestTaskMatches = { true },
+            onTargetWait = { error("verified target should not require polling") })
+
+        assertTrue(screen.back() is ActionResult.Ok)
+        assertEquals(1, backs)
+        assertEquals("target", screen.peek().packageName)
+        screen.checkAppAccessNow()
+    }
+
+    @Test fun onlyAnInactiveUnownedWindowCanBeIgnored() = runTest {
+        var target = AppWindowOwner("target", foreground = true)
+        var windowsAvailable = true
+        var companionWindow = AppWindowOwner(null, foreground = true)
+        var topMatches = true
+        var token = 1L
+        var changesDuringCheck = false
+        val screen = AppAccessScreenPort(FakeScreen(), AppAccessPolicy.ALLOW, onlyPackage = "target",
+            packages = { error("use the typed window probe") },
+            testWindows = { if (windowsAvailable) listOf(companionWindow, target) else emptyList() },
+            windowToken = { token },
+            topTestTaskMatches = {
+                if (changesDuringCheck) token++
+                topMatches
+            })
+
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+        companionWindow = AppWindowOwner(null, foreground = false)
+        topMatches = false
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+        topMatches = true
+        changesDuringCheck = true
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+        changesDuringCheck = false
+        companionWindow = AppWindowOwner("other", foreground = false)
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+        companionWindow = AppWindowOwner("target", foreground = false)
+        target = target.copy(foreground = false)
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+        windowsAvailable = false
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+    }
+
     @Test fun readThatCrossesIntoBlockedAppDoesNotReturnContent() = runTest {
         var pkg = "allowed"
         val inner = object : ScreenPort by FakeScreen() {

@@ -174,7 +174,7 @@ internal class Interfaces(
             com.wangzan101.mika.core.record.PlaybackCapture(frame, null,
                 com.wangzan101.mika.core.record.PlaybackMark.of(tool.verb, checked, element, snap))
         } else null
-        if (tool.verb == Verb.Tap) currentCoroutineContext()[TestTapReceipt]?.beforeFrame = playback?.before
+        currentCoroutineContext()[TestTapReceipt]?.beforeFrame = playback?.before
         return Prep(session, probe, aimed, playback)
     }
 
