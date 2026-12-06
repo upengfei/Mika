@@ -326,6 +326,20 @@ class CapsuleController(
         refresh()
     }
 
+    private var observedExploration: Pair<String, Any>? = null
+
+    internal fun observeExploration(runKey: String): AutoCloseable {
+        val observation = runKey to Any()
+        observedExploration = observation
+        refresh()
+        return AutoCloseable {
+            if (observedExploration === observation) {
+                observedExploration = null
+                refresh()
+            }
+        }
+    }
+
     private data class RenderSettings(
         val mode: CapsuleMode,
         val opacity: CapsuleIdleOpacity,
@@ -398,6 +412,7 @@ class CapsuleController(
             s.runs, s.mode, s.mikaInForeground, screenInteractive = !s.locked,
             serviceAvailable = service != null && service !== failedOn, cardOpen = expanded, kept = s.kept, fullscreen = s.fullscreen,
             notices = s.notices,
+            observedExplorationRun = observedExploration?.first,
         )
         val shown = model.update(inputs, System.currentTimeMillis()) as? CapsuleView.Shown
         schedule(model.nextChangeAt)
@@ -408,7 +423,11 @@ class CapsuleController(
         // App 已交到你手上:顶部那一条代替卡片
         if (shown.kind == CapsuleKind.HandedOver) resetCard()
         view = shown
-        card = if (expanded) CapsuleCards.of(model.cardRuns(), follow, idle, s.kept) else null
+        card = when {
+            !expanded -> null
+            s.mikaInForeground -> CapsuleCards.of(model.cardRuns().filter { it.run.key == shown.runKey })
+            else -> CapsuleCards.of(model.cardRuns(), follow, idle, s.kept)
+        }
         if (expanded && card == null) resetCard()
         updateThread(card as? CardView.Chat, s.runs)
         // 换成了没有输入框的内容(例如变成要你同意):输入框收起,焦点还给下面的 App

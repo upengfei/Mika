@@ -31,7 +31,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.R
 import com.wangzan101.mika.confirm.ConfirmationCopy
 import com.wangzan101.mika.confirm.ConfirmationNotifier
@@ -41,6 +43,7 @@ import com.wangzan101.mika.takeover.TakeoverQueue
 import com.wangzan101.mika.task.TaskRun
 import com.wangzan101.mika.task.TaskService
 import com.wangzan101.mika.testworkspace.TestCaseExecutionSnapshot
+import com.wangzan101.mika.testworkspace.TestRunMode
 import com.wangzan101.mika.testworkspace.displayTestText
 import com.wangzan101.mika.ui.components.PageBackground
 import com.wangzan101.mika.ui.components.TopBar
@@ -61,6 +64,12 @@ internal fun ExplorationObservationScreen(
     val display = run?.displayId?.collectAsStateWithLifecycle()?.value ?: -1
     val stage = run?.takeoverStage?.collectAsStateWithLifecycle()?.value
     val active = run != null && state !is TaskState.Terminal
+    if (run != null && active && snapshot?.mode == TestRunMode.Exploration) {
+        LifecycleResumeEffect(run.key) {
+            val observation = (context.applicationContext as MikaApp).capsule.observeExploration(run.key)
+            onPauseOrDispose { observation.close() }
+        }
+    }
     val frame = run?.frames?.collectAsStateWithLifecycle(minActiveState = Lifecycle.State.RESUMED)?.value
         ?.takeIf { active && stage != Takeover.Stage.HandedOver && run.frames.value != null && !it.isRecycled }
     val target = snapshot?.contract?.targetApp

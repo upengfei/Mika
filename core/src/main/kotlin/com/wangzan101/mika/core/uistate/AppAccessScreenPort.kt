@@ -111,14 +111,15 @@ class AppAccessScreenPort(
     private suspend fun testPackages(windows: List<AppWindowOwner>, token: Long?): List<String?> {
         val owners = windows.map { it.packageName }
         if (owners.any { !it.isNullOrBlank() && it != onlyPackage }) return owners
-        if (windows.none { it.foreground && it.packageName == onlyPackage }) return emptyList()
-        // Only an unowned, inactive companion window can be ignored. Require both sources
-        // to agree on the target and discard the result if windows changed during the check.
-        val canIgnore = owners.any { it.isNullOrBlank() } &&
-            windows.none { it.foreground && it.packageName.isNullOrBlank() }
-        return if (canIgnore && topTestTaskMatches() && windowToken?.invoke() == token) {
-            owners.filterNot { it.isNullOrBlank() }
-        } else owners
+        if (onlyPackage !in owners) return emptyList()
+        val hasForegroundTarget = windows.any { it.foreground && it.packageName == onlyPackage }
+        if (hasForegroundTarget && owners.none { it.isNullOrBlank() }) return owners
+
+        // A virtual display can have an unfocused top activity while the user is on the main screen.
+        // In that case, verify both the window owner and the tracked top task on the virtual display.
+        if (windows.any { it.foreground && it.packageName.isNullOrBlank() }) return emptyList()
+        if (!topTestTaskMatches() || windowToken?.invoke() != token) return emptyList()
+        return owners.filterNot { it.isNullOrBlank() }
     }
 
     /** 只重试识别窗口。探针读不到归属时才开始计时，识别出其他包会立即退出。 */

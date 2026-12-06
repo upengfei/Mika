@@ -171,6 +171,23 @@ class AppAccessScreenPortTest {
         screen.checkAppAccessNow()
     }
 
+    @Test fun virtualScreenVerifiesAnUnfocusedWindowUsingTheTopTask() = runTest {
+        val target = UiWindowTree(1, "application", 0, null, "target", false, false, emptyList())
+        val inner = object : ScreenPort by FakeScreen() {
+            override suspend fun peek() = withWindows("target").copy(windows = listOf(target))
+        }
+        var topMatches = true
+        val screen = AppAccessScreenPort(inner, AppAccessPolicy.ALLOW, onlyPackage = "target",
+            packages = { error("use the typed window probe") }, testWindows = { listOf(target.owner()) },
+            topTestTaskMatches = { topMatches }, onTargetWait = { error("the virtual target is already on top") })
+
+        screen.checkAppAccessNow()
+        assertEquals("target", screen.peek().packageName)
+
+        topMatches = false
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+    }
+
     @Test fun onlyAnInactiveUnownedWindowCanBeIgnored() = runTest {
         var target = AppWindowOwner("target", foreground = true)
         var windowsAvailable = true
@@ -199,6 +216,7 @@ class AppAccessScreenPortTest {
         denied("app_access_test_scope") { screen.checkAppAccessNow() }
         companionWindow = AppWindowOwner("target", foreground = false)
         target = target.copy(foreground = false)
+        topMatches = false
         denied("app_access_test_scope") { screen.checkAppAccessNow() }
         windowsAvailable = false
         denied("app_access_test_scope") { screen.checkAppAccessNow() }

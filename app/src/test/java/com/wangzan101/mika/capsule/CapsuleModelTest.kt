@@ -43,6 +43,17 @@ class CapsuleModelTest {
 
     // ---------- 什么时候不显示 ----------
 
+    @Test fun capsuleShowsTheActiveExplorationWhileTheObservationPageIsOpen() {
+        val observed = run("explore", running("在查看界面"))
+        val other = run("other", confirm)
+        val observing = inputs(observed, other, foreground = true).copy(observedExplorationRun = observed.key)
+
+        assertEquals(observed.key, shown(model.update(observing, 0)).runKey)
+        assertEquals(CapsuleView.Hidden, model.update(observing.copy(mode = CapsuleMode.Off), 1))
+        assertEquals(CapsuleView.Hidden, model.update(observing.copy(runs = listOf(other)), 2))
+        assertEquals(CapsuleView.Hidden, model.update(observing.copy(observedExplorationRun = null), 3))
+    }
+
     @Test fun hiddenWhenOffForegroundLockedOrNoService() {
         val r = run("a", running("在搜牙膏"))
         assertEquals(CapsuleView.Hidden, model.update(inputs(r, mode = CapsuleMode.Off), 0))

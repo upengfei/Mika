@@ -96,6 +96,7 @@ data class CapsuleInputs(
     val fullscreen: Boolean = false,
     /** 主动能力判为值得提醒、用户还没在提醒列表里看过的条数(只要个数,不带通知里的任何字)。 */
     val notices: Int = 0,
+    val observedExplorationRun: String? = null,
 )
 
 /** 胶囊的状态,按优先级从高到低排([ordinal] 小的先显示);[Idle] 是「一直显示」时没任务的图标。 */
@@ -142,7 +143,7 @@ sealed interface CapsuleView {
 
 /**
  * 胶囊的纯逻辑:每次输入变了(或到了 [nextChangeAt])调 [update],得到此刻该显示什么。规则:
- * - 不显示:开关关着、无障碍服务不可用、Mika 自己的界面在前台、屏幕关着或锁着;
+ * - 开关关着、无障碍服务不可用、屏幕关着或锁着时隐藏。Shike 在前台时只显示观察页上正在运行的探索任务。
  * - 一次只显示最要紧的那件事,优先级见 [CapsuleKind];好几件事时拼上「共 N 件」,有要你处理的变橙:「1 件要你处理 · 共 2 件」;
  * - 平时是一颗图标:在跑、等条件时只在圈和角标上变,换了一步不展开;
  * - 有要你处理的、而用户还没在卡片里看过它时展开成胶囊,一直停着,直到打开卡片或那件事不再要你;
@@ -210,13 +211,19 @@ class CapsuleModel(private val reasonLabel: (String) -> String? = { null }) {
         seen.retainAll(marks)
         if (inputs.cardOpen) seen += marks
 
-        if (inputs.mode == CapsuleMode.Off || !inputs.serviceAvailable || inputs.fullscreen || inputs.mikaInForeground || !inputs.screenInteractive) {
+        val observed = inputs.observedExplorationRun?.let { key ->
+            inputs.runs.firstOrNull { it.key == key && it.state != TaskState.Idle && !it.state.ended() }
+        }
+        if (inputs.mode == CapsuleMode.Off || !inputs.serviceAvailable || inputs.fullscreen ||
+            !inputs.screenInteractive || (inputs.mikaInForeground && observed == null)
+        ) {
             // 再出现时直接显示最新的那句,不接着上次的节流
             shownIdentity = null
             shownText = null
             return CapsuleView.Hidden
         }
-        val candidate = activeView(inputs.runs) ?: endedView(now) ?: keptView(inputs.kept) ?: noticeView(inputs) ?: idleView(inputs.mode) ?: run {
+        val visibleRuns = if (inputs.mikaInForeground) listOfNotNull(observed) else inputs.runs
+        val candidate = activeView(visibleRuns) ?: endedView(now) ?: keptView(inputs.kept) ?: noticeView(inputs) ?: idleView(inputs.mode) ?: run {
             shownIdentity = null
             shownText = null
             return CapsuleView.Hidden
