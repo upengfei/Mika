@@ -1,6 +1,6 @@
 package com.wangzan101.mika.core.uistate
 
-import com.wangzan101.mika.core.access.TestTapReceipt
+import com.wangzan101.mika.core.access.TestActionReceipt
 import com.wangzan101.mika.core.prompt.Feedback
 import com.wangzan101.mika.core.replay.Anchors
 import com.wangzan101.mika.core.replay.Selector
@@ -174,7 +174,7 @@ internal class Interfaces(
             com.wangzan101.mika.core.record.PlaybackCapture(frame, null,
                 com.wangzan101.mika.core.record.PlaybackMark.of(tool.verb, checked, element, snap))
         } else null
-        currentCoroutineContext()[TestTapReceipt]?.beforeFrame = playback?.before
+        if (tool.writesScreen) currentCoroutineContext()[TestActionReceipt]?.beforeFrame = playback?.before
         return Prep(session, probe, aimed, playback)
     }
 
@@ -347,6 +347,12 @@ internal class Interfaces(
 
     /** 此刻重新读最近操作的那块屏,不登记编号、不改模型手里的读屏;读不到为 null。 */
     suspend fun peek(): ScreenSnapshot? = session.peek()
+
+    internal suspend fun actionSnapshot(): ScreenSnapshot? = screenAttempt { session.snapshot(internal = true) }
+
+    internal suspend fun evidenceFrame(): ByteArray? = session.evidenceFrame()
+
+    internal fun transientMessages() = session.screen.transientMessages()
 
     /** 等最近操作的那块屏稳定,最多 [timeoutMs];读不到状态也照常返回。 */
     override suspend fun settle(timeoutMs: Long) {

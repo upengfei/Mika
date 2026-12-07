@@ -250,6 +250,8 @@ class RunHandle internal constructor(
         }
     }
 
+    override fun evidence(mediaId: Int, png: ByteArray): Boolean = writeFrame(mediaId, png)
+
     override fun close() {
         synchronized(lock) {
             if (closing) return
@@ -298,15 +300,16 @@ class RunHandle internal constructor(
         if (e is RunEvent.TaskEnded || sinceSummary >= SUMMARY_EVERY) writeSummary()
     }
 
-    private fun writeFrame(id: Int, png: ByteArray) {
-        val jpg = safely("screen") { encode(png) } ?: return
-        synchronized(RunStore.evidenceLock) {
-            if (!dir.isDirectory) return
+    private fun writeFrame(id: Int, png: ByteArray): Boolean {
+        val jpg = safely("screen") { encode(png) } ?: return false
+        return synchronized(RunStore.evidenceLock) {
+            if (!dir.isDirectory) return@synchronized false
             safely("screen") {
                 val f = File(dir, RunStore.screenPath(id))
                 f.parentFile?.mkdirs()
                 f.writeBytes(jpg)
-            }
+                true
+            } ?: false
         }
     }
 

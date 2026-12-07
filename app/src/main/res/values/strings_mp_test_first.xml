@@ -56,6 +56,10 @@
     <string name="mp_explore_step_limit" translatable="false">最大探索步数</string>
     <string name="mp_explore_step_limit_hint" translatable="false">仅用于 AI 探索，填写 1–500 步</string>
     <string name="mp_home_start_exploration" translatable="false">开始探索</string>
+    <string name="mp_run_current_step" translatable="false">当前第 %1$d 步</string>
+    <string name="mp_timeline_latest" translatable="false">回到最新</string>
+    <string name="mp_explore_issue_count" translatable="false">已记录 %1$d 条异常</string>
+    <string name="mp_explore_hide_issues" translatable="false">收起 %1$d 条异常</string>
     <string name="mp_explore_observation" translatable="false">AI 探索观察</string>
     <string name="mp_explore_watch" translatable="false">查看实时画面</string>
     <string name="mp_explore_waiting_screen" translatable="false">正在打开被测应用…</string>

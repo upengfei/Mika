@@ -29,4 +29,14 @@ class RunEventBus : RunSink {
             catch (_: Throwable) { /* 同上 */ }
         }
     }
+
+    override fun evidence(mediaId: Int, png: ByteArray): Boolean {
+        var saved = false
+        listeners.forEach { listener ->
+            try { if (listener.evidence(mediaId, png)) saved = true }
+            catch (e: CancellationException) { throw e }
+            catch (_: Throwable) { /* 同上 */ }
+        }
+        return saved
+    }
 }

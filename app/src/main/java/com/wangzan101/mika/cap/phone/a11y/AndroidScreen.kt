@@ -1,6 +1,6 @@
 package com.wangzan101.mika.cap.phone.a11y
 
-import com.wangzan101.mika.core.access.recordTestTapDispatch
+import com.wangzan101.mika.core.access.recordTestActionDispatch
 
 import android.accounts.AccountManager
 import android.app.AlarmManager
@@ -445,7 +445,7 @@ class AndroidScreen(
     private suspend fun noteTapSent(login: Boolean) {
         if (testLaunchTarget == null) return
         if (login) testLoginSubmitted = true
-        recordTestTapDispatch()
+        recordTestActionDispatch()
     }
 
     private fun testLoginAt(x: Int, y: Int): Boolean = testLaunchTarget != null && read().entries.any { entry ->
@@ -568,7 +568,7 @@ class AndroidScreen(
 
     override suspend fun back(): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
-        verified(onSent = { recordTestTapDispatch() }) { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
+        verified(onSent = { recordTestActionDispatch() }) { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
     }
 
     override suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.IO) {

@@ -2,6 +2,8 @@ package com.wangzan101.mika.core.uistate
 
 import com.wangzan101.mika.core.visual.FrameGrid
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -174,6 +176,7 @@ sealed interface ActionResult {
         val inProfile: String? = null,
         val profileUser: Int? = null,
         val requestedUser: Int? = null,
+        val centerRetried: Boolean = false,
     ) : ActionResult
 
     /** 引用已过期时 reason 为 "ref_expired"。[hint] 是端口的补充说明(例如盖住目标的是什么),原样附在错误说明后。 */
@@ -206,6 +209,7 @@ interface ScreenPort {
 
     /** 读一屏但不登记编号(模型手里的 ref 不受影响);不可逆判定用。 */
     suspend fun peek(): ScreenSnapshot = snapshot()
+    fun transientMessages(): Flow<ScreenEvent> = emptyFlow()
     suspend fun screenshotPng(): ByteArray?
     /** 可选的本机文字识别；null 表示当前画面不可读或端口没有 OCR。 */
     suspend fun readVisibleText(): List<VisibleTextLine>? = null

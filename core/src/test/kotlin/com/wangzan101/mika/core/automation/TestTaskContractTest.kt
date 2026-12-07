@@ -93,6 +93,19 @@ class TestTaskContractTest {
         }
     }
 
+    @Test fun roundTripsAssertionPositionAndRejectsMissingAction() {
+        val spec = TestAssertionSpec("visible", TestAssertionKind.HARD, "确认工作台",
+            expectedText = "工作台", afterStepId = "open")
+        val contract = TestTaskContract(id = "test", command = "打开测试应用",
+            targetApp = "com.example", steps = listOf(TestStepSpec("open", "打开应用", TestUiAction.Open)),
+            assertions = listOf(spec), modelPolicy = TestModelPolicy("test", "v1"))
+        assertTrue(TestTaskContracts.validate(contract).isEmpty())
+        for (format in TestTaskFormat.entries) {
+            assertEquals(contract, TestTaskContracts.parse(TestTaskContracts.encode(contract, format), format))
+        }
+        assertFalse(TestTaskContracts.validate(contract.copy(assertions = listOf(spec.copy(afterStepId = "missing")))).isEmpty())
+    }
+
     @Test fun rejectsDuplicateAssertionIdsAndMissingCommand() {
         val contract = TestTaskContract(
             id = "bad",

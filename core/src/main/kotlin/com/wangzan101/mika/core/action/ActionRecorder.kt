@@ -5,6 +5,8 @@ import com.wangzan101.mika.core.record.Redactor
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.record.RunSink
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import com.wangzan101.mika.core.tool.Verb
@@ -82,6 +84,21 @@ class ActionRecorder(
             // 同上
         }
         return id
+    }
+
+    suspend fun saveEvidenceFrame(png: ByteArray): Int? {
+        val id = nextShot()
+        return id.takeIf {
+            withContext(Dispatchers.IO) {
+                try {
+                    sink.evidence(id, png)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
     }
 
     private companion object {

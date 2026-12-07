@@ -164,6 +164,8 @@ internal class NewDataTracker {
     var stale = 0
         private set
 
+    fun startRecovery() { stale = 0 }
+
     /** 返回 true 表示已到连续无新数据上限。失败、没有文字的调用不打断也不增加计数。 */
     fun after(verb: Verb?, exec: ToolExecution): Boolean {
         if (verb !in COLLECTION_VERBS || exec.content["ok"] != JsonPrimitive(true)) return false

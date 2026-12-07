@@ -11,6 +11,8 @@ import java.lang.reflect.Proxy
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.EmptyCoroutineContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Test
@@ -112,6 +114,37 @@ class AppAccessScreenPortTest {
         assertEquals(RunProgress.WaitingForTarget(15, retry = false), progress.first())
         assertTrue(RunProgress.WaitingForTarget(15, retry = true) in progress)
         assertNull(progress.last())
+    }
+
+    @Test fun testTargetIsRestoredBeforeActingButNotForPreview() = runTest {
+        var restored = false
+        var taps = 0
+        val inner = object : ScreenPort by FakeScreen() {
+            override suspend fun tapXY(x: Int, y: Int): ActionResult {
+                assertTrue(restored)
+                taps++
+                return ActionResult.Ok()
+            }
+        }
+        val screen = AppAccessScreenPort(inner, AppAccessPolicy.ALLOW, onlyPackage = "target",
+            packages = { if (restored) listOf("target") else emptyList() },
+            recoverTestWindow = { restored = true; true })
+
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+        assertFalse(restored)
+        assertTrue(screen.tapXY(1, 1) is ActionResult.Ok)
+        assertEquals(1, taps)
+    }
+
+    @Test fun scheduledTargetOnMainStopsWithoutPollingOrTapping() = runTest {
+        val inner = object : ScreenPort by FakeScreen() {
+            override suspend fun tapXY(x: Int, y: Int): ActionResult = error("must not tap")
+        }
+        val screen = AppAccessScreenPort(inner, AppAccessPolicy.ALLOW, onlyPackage = "target",
+            packages = { emptyList() }, onTargetWait = { error("must not wait") },
+            recoverTestWindow = { throw AppAccessDenied(AppAccessDenied.TEST_TARGET_ON_MAIN, "target") })
+
+        denied(AppAccessDenied.TEST_TARGET_ON_MAIN) { screen.tapXY(1, 1) }
     }
 
     @Test fun testTargetTimesOutAfterExactlyOneRetry() = runTest {
@@ -263,6 +296,15 @@ class AppAccessScreenPortTest {
         }
     }
 
+    @Test fun transientMessagesCheckTheEventOwnerOnCollection() = runTest {
+        val allowed = ScreenEvent("toast", "allowed", "保存失败")
+        val inner = object : ScreenPort by FakeScreen() {
+            override fun transientMessages() = flowOf(allowed, allowed.copy(packageName = "bank"), allowed.copy(packageName = null))
+        }
+        val screen = AppAccessScreenPort(inner, blocked(), packages = { error("事件使用自身窗口归属") }, onlyPackage = "allowed")
+        assertEquals(listOf(allowed), screen.transientMessages().toList())
+    }
+
     private fun portMembers(): List<Method> = ScreenPort::class.java.methods.filter { it.name !in OWN }
 
     /** 什么都只记下名字的端口;读屏给一屏前台是 bank 的。 */
@@ -379,7 +421,8 @@ class AppAccessScreenPortTest {
 
     private companion object {
         /** 边界自己的成员。 */
-        val OWN = setOf("getAppAccess", "checkAppAccess")
+        // The cold event flow checks the event owner on collection in its own test.
+        val OWN = setOf("getAppAccess", "checkAppAccess", "transientMessages")
 
         /** 不碰任何 App 界面、原样转交的成员;按目标挑 App 的系统动作由端口自己看名单。加进来要说得出为什么。 */
         val PASS_THROUGH = setOf("systemAction", "systemCommand", "bulkCalendarInsert", "listApps", "otherProfiles", "appCopies", "getAfterTask")

@@ -103,11 +103,61 @@ sealed interface RunEvent {
         val callId: String? = null,
     ) : RunEvent
 
+    /** Android 已接收操作，业务结果由后续观察或断言核查。 */
+    @Serializable @SerialName("action_dispatched")
+    data class ActionDispatched(
+        override val atMs: Long, val step: Int, val tool: String, val callId: String, val durationMs: Long?,
+    ) : RunEvent
+
     /** 操作后的只读核查。error 为空仅表示目标窗口已核实。 */
     @Serializable @SerialName("action_verification")
     data class ActionVerification(
         override val atMs: Long, val step: Int, val callId: String, val durationMs: Long?,
         val error: String? = null, val beforeScreenshotId: Int? = null,
+    ) : RunEvent
+
+    @Serializable @SerialName("exploration_issue")
+    data class ExplorationIssue(
+        override val atMs: Long,
+        val step: Int,
+        val kind: ExplorationIssueKind,
+        val actual: String,
+        val expected: String? = null,
+        val screenshotId: Int? = null,
+        val beforeScreenshotId: Int? = null,
+        val captureNote: String? = null,
+        val blocked: Boolean = false,
+    ) : RunEvent
+
+    @Serializable @SerialName("test_step_review")
+    data class TestStepReview(
+        override val atMs: Long,
+        val step: Int,
+        val callId: String,
+        val description: String,
+        val execution: String,
+        val visual: String,
+        val detail: String,
+        val screenshotId: Int? = null,
+        val beforeScreenshotId: Int? = null,
+        val screenshotNote: String? = null,
+    ) : RunEvent {
+        val flagged: Boolean get() = execution == "failed" || execution == "unverified" || visual == "issue" || visual == "review"
+    }
+
+    /** A read-only test assertion executed at its authored location in a case. */
+    @Serializable @SerialName("assertion_step")
+    data class AssertionStep(
+        override val atMs: Long,
+        val afterStep: Int,
+        val id: String,
+        val description: String,
+        val verdict: String,
+        val reason: String,
+        val durationMs: Long,
+        val screenshotId: Int? = null,
+        val required: Boolean = true,
+        val screenshotNote: String? = null,
     ) : RunEvent
 
     /** 回放路线走到第 [step]/[total] 步;[matched] 为 false 表示在此交还给模型。 */
@@ -301,6 +351,11 @@ sealed interface RunEvent {
     }
 }
 
+@Serializable
+enum class ExplorationIssueKind {
+    Error, CannotVerify, Mismatch, UnexpectedPopup, PopupBlocked, Visual, VisualError,
+}
+
 /** run.json 的内容:一次运行的概要,由事件累计而来。 */
 @Serializable
 data class RunSummary(
@@ -335,6 +390,7 @@ data class RunSummary(
             cachedTokens = cachedTokens + (e.cachedTokens ?: 0),
         )
         is RunEvent.Verifier -> copy(verdict = e.verdict)
+        is RunEvent.AssertionStep -> if (e.required && e.verdict != "pass") copy(verdict = e.verdict) else this
         is RunEvent.TaskEnded -> copy(endedAtMs = e.atMs, outcome = e.outcome, answerOrReason = e.answerOrReason)
         is RunEvent.OutcomeJudged -> copy(judged = e.outcome)
         else -> this

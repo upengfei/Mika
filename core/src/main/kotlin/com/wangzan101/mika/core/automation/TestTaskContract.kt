@@ -46,7 +46,19 @@ data class TestAssertionSpec(
     val required: Boolean = true,
     /** HARD assertions compare this literal with fresh target-page evidence, never with an LLM verdict. */
     val expectedText: String? = null,
+    /** When present, run this read-only assertion immediately after the named action. */
+    val afterStepId: String? = null,
+    val popup: TestPopupExpectation? = null,
+    val popupPackage: String? = null,
+    val popupButton: String? = null,
 )
+
+@Serializable
+enum class TestPopupExpectation(val wire: String) {
+    @SerialName("required") Required("required"),
+    @SerialName("forbidden") Forbidden("forbidden"),
+    @SerialName("allowed") Allowed("allowed"),
+}
 
 @Serializable
 enum class TestAssertionKind {
@@ -113,6 +125,10 @@ object TestTaskContracts {
                 contract.assertions.forEach {
                     appendLine("  - id: ${quote(it.id)}\n    kind: ${it.kind.name.lowercase()}\n    description: ${quote(it.description)}\n    required: ${it.required}")
                     it.expectedText?.let { text -> appendLine("    expectedText: ${quote(text)}") }
+                    it.afterStepId?.let { stepId -> appendLine("    afterStepId: ${quote(stepId)}") }
+                    it.popup?.let { mode -> appendLine("    popup: ${mode.wire}") }
+                    it.popupPackage?.let { pkg -> appendLine("    popupPackage: ${quote(pkg)}") }
+                    it.popupButton?.let { button -> appendLine("    popupButton: ${quote(button)}") }
                 }
             }
             appendLine("modelPolicy:\n  model: ${quote(contract.modelPolicy.model)}\n  promptVersion: ${quote(contract.modelPolicy.promptVersion)}")
@@ -139,6 +155,21 @@ object TestTaskContracts {
         }
         if (contract.assertions.any { it.id.isBlank() || it.description.isBlank() }) add("assertions must have non-blank id and description")
         if (contract.assertions.any { it.expectedText != null && it.expectedText.isBlank() }) add("assertion expectedText must not be blank")
+        val ordered = contract.assertions.filter { it.afterStepId != null }
+        if (ordered.any { assertion -> contract.steps.none { it.id == assertion.afterStepId && it.uiAction != null } }) {
+            add("步骤断言必须关联一个有固定操作的步骤。")
+        }
+        if (ordered.any { it.kind != TestAssertionKind.HARD || (it.popup == null && it.expectedText.isNullOrBlank()) }) {
+            add("步骤断言必须配置客观预期文字。")
+        }
+        if (contract.assertions.any { it.popup != null && (it.afterStepId == null ||
+                (it.expectedText.isNullOrBlank() && it.popupButton.isNullOrBlank())) }) {
+            add("弹窗断言须关联固定操作，并填写弹窗文字或按钮文字。")
+        }
+        if (contract.assertions.any { it.popupPackage?.isBlank() == true || it.popupButton?.isBlank() == true ||
+                (it.popup == null && (it.popupPackage != null || it.popupButton != null)) }) {
+            add("弹窗来源和按钮须配置在弹窗断言中。")
+        }
         contract.assertions.groupBy { it.id }.filterValues { it.size > 1 }.keys.forEach { add("duplicate assertion id: $it") }
         contract.schedule?.intervalMinutes?.let { if (it <= 0) add("schedule.intervalMinutes must be positive") }
         if (contract.modelPolicy.model.isBlank()) add("modelPolicy.model must not be blank")

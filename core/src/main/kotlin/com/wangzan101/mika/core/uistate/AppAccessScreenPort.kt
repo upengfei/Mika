@@ -3,10 +3,12 @@ package com.wangzan101.mika.core.uistate
 import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.access.AppAccessPolicy
 import com.wangzan101.mika.core.access.AppAccessState
-import com.wangzan101.mika.core.access.TestTapReceipt
+import com.wangzan101.mika.core.access.recordTestActionDispatch
 import com.wangzan101.mika.core.agent.RunProgress
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -29,6 +31,7 @@ class AppAccessScreenPort(
     private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
     private val onlyPackage: String? = null,
     private val onTargetWait: (RunProgress.WaitingForTarget?) -> Unit = {},
+    private val recoverTestWindow: suspend () -> Boolean = { false },
     private val testWindows: (suspend () -> List<AppWindowOwner>)? = null,
     private val topTestTaskMatches: suspend () -> Boolean = { false },
 ) : ScreenPort {
@@ -39,7 +42,7 @@ class AppAccessScreenPort(
 
     override suspend fun checkAppAccess() {
         if (onlyPackage != null) {
-            awaitTestTarget { if (testTargetPresent(testPackages())) Unit else null }
+            awaitTestTarget { if (probeTestTarget()) Unit else null }
         } else {
             checkOrdinaryAccess()
         }
@@ -102,6 +105,12 @@ class AppAccessScreenPort(
         return found.isNotEmpty() && found.all { it == target }
     }
 
+    private suspend fun probeTestTarget(): Boolean {
+        if (testTargetPresent(testPackages())) return true
+        if (protectedUi() || !recoverTestWindow()) return false
+        return testTargetPresent(testPackages())
+    }
+
     private suspend fun testPackages(): List<String?> {
         val token = windowToken?.invoke()
         val probe = testWindows ?: return packages()
@@ -154,7 +163,7 @@ class AppAccessScreenPort(
     /** 读一屏:读到的就带着窗口归属,读完拿它核对;端口不给窗口时退回问窗口。 */
     private suspend fun observed(read: suspend () -> ScreenSnapshot): ScreenSnapshot {
         if (onlyPackage != null) return awaitTestTarget {
-            if (!testTargetPresent(testPackages())) null
+            if (!probeTestTarget()) null
             else {
                 val token = windowToken?.invoke()
                 val snap = read()
@@ -182,17 +191,19 @@ class AppAccessScreenPort(
         return value
     }
 
-    private suspend fun checkedTap(tap: suspend () -> ActionResult): ActionResult = checked {
-        tap().also { result ->
-            if (onlyPackage != null && result is ActionResult.Ok) currentCoroutineContext()[TestTapReceipt]?.sent = true
-        }
+    private suspend fun noteAccepted(result: ActionResult) {
+        if (onlyPackage != null && result is ActionResult.Ok) recordTestActionDispatch()
+    }
+
+    private suspend fun checkedAction(action: suspend () -> ActionResult): ActionResult = checked {
+        action().also { noteAccepted(it) }
     }
 
     /** 窗口在读取期间失去归属时丢掉该次内容，只在重新核实窗口后再读取。 */
     private suspend fun <T> checkedRead(read: suspend () -> T): T {
         if (onlyPackage == null) return checked(read)
         return awaitTestTarget {
-            if (!testTargetPresent(testPackages())) null
+            if (!probeTestTarget()) null
             else {
                 val value = read()
                 if (testTargetPresent(testPackages())) Unit to value else null
@@ -208,6 +219,13 @@ class AppAccessScreenPort(
     // ---------- 读屏 ----------
     override suspend fun snapshot() = observed { inner.snapshot() }
     override suspend fun peek() = observed { inner.peek() }
+    override fun transientMessages() = flow {
+        emitAll(inner.transientMessages().filter { event ->
+            val pkg = event.packageName
+            pkg != null && (onlyPackage == null || onlyPackage == pkg) &&
+                !(protectedUi() && ownPackage == pkg) && appAccess.current().denial(pkg) == null
+        })
+    }
     override suspend fun screenshotPng() = checkedRead { inner.screenshotPng() }
     override suspend fun readVisibleText() = checkedRead { inner.readVisibleText() }
     override suspend fun frameGrid() = checkedRead { inner.frameGrid() }
@@ -215,20 +233,20 @@ class AppAccessScreenPort(
     override suspend fun checkScreen() = checkedRead { inner.checkScreen() }
 
     // ---------- 在当前屏上的动作 ----------
-    override suspend fun tapRef(ref: String, snapshotId: String) = checkedTap { inner.tapRef(ref, snapshotId) }
-    override suspend fun tapXY(x: Int, y: Int) = checkedTap { inner.tapXY(x, y) }
-    override suspend fun doubleTapRef(ref: String, snapshotId: String) = checkedTap { inner.doubleTapRef(ref, snapshotId) }
-    override suspend fun doubleTapXY(x: Int, y: Int) = checkedTap { inner.doubleTapXY(x, y) }
-    override suspend fun typeText(ref: String?, snapshotId: String?, text: String) = checked { inner.typeText(ref, snapshotId, text) }
-    override suspend fun clearText(ref: String?, snapshotId: String?) = checked { inner.clearText(ref, snapshotId) }
-    override suspend fun typeAt(x: Int, y: Int, text: String) = checked { inner.typeAt(x, y, text) }
-    override suspend fun clearAt(x: Int, y: Int) = checked { inner.clearAt(x, y) }
-    override suspend fun scroll(ref: String?, snapshotId: String?, down: Boolean) = checked { inner.scroll(ref, snapshotId, down) }
-    override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = checked { inner.swipe(x1, y1, x2, y2, durationMs) }
+    override suspend fun tapRef(ref: String, snapshotId: String) = checkedAction { inner.tapRef(ref, snapshotId) }
+    override suspend fun tapXY(x: Int, y: Int) = checkedAction { inner.tapXY(x, y) }
+    override suspend fun doubleTapRef(ref: String, snapshotId: String) = checkedAction { inner.doubleTapRef(ref, snapshotId) }
+    override suspend fun doubleTapXY(x: Int, y: Int) = checkedAction { inner.doubleTapXY(x, y) }
+    override suspend fun typeText(ref: String?, snapshotId: String?, text: String) = checkedAction { inner.typeText(ref, snapshotId, text) }
+    override suspend fun clearText(ref: String?, snapshotId: String?) = checkedAction { inner.clearText(ref, snapshotId) }
+    override suspend fun typeAt(x: Int, y: Int, text: String) = checkedAction { inner.typeAt(x, y, text) }
+    override suspend fun clearAt(x: Int, y: Int) = checkedAction { inner.clearAt(x, y) }
+    override suspend fun scroll(ref: String?, snapshotId: String?, down: Boolean) = checkedAction { inner.scroll(ref, snapshotId, down) }
+    override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long) = checkedAction { inner.swipe(x1, y1, x2, y2, durationMs) }
     override suspend fun idleScroll(fraction: Double) = checked { inner.idleScroll(fraction) }
-    override suspend fun gesture(paths: List<List<Pair<Int, Int>>>, durationMs: Long) = checked { inner.gesture(paths, durationMs) }
-    override suspend fun back() = checkedTap { inner.back() }
-    override suspend fun pressKey(keyCode: Int) = checked { inner.pressKey(keyCode) }
+    override suspend fun gesture(paths: List<List<Pair<Int, Int>>>, durationMs: Long) = checkedAction { inner.gesture(paths, durationMs) }
+    override suspend fun back() = checkedAction { inner.back() }
+    override suspend fun pressKey(keyCode: Int) = checkedAction { inner.pressKey(keyCode) }
     override suspend fun setWheel(ref: String, snapshotId: String, value: String) = checked { inner.setWheel(ref, snapshotId, value) }
 
     // ---------- 等待与事件 ----------
@@ -242,12 +260,12 @@ class AppAccessScreenPort(
     // ---------- 按目标打开:可以离开受限的 App,只看目标 ----------
     override suspend fun openApp(packageName: String, cold: Boolean): ActionResult {
         target(packageName)
-        return inner.openApp(packageName, cold)
+        return inner.openApp(packageName, cold).also { noteAccepted(it) }
     }
 
     override suspend fun openAppCopy(packageName: String, userId: Int, cold: Boolean): ActionResult {
         target(packageName)
-        return inner.openAppCopy(packageName, userId, cold)
+        return inner.openAppCopy(packageName, userId, cold).also { noteAccepted(it) }
     }
 
     override suspend fun shareText(packageName: String, text: String): ActionResult {

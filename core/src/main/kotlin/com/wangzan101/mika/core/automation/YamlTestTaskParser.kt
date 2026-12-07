@@ -6,6 +6,9 @@ import kotlinx.serialization.json.Json
 internal object YamlTestTaskParser {
     private val stepFields = setOf("id", "instruction", "uiAction", "resourceId", "beforeText", "afterText")
 
+    private val assertionFields = setOf("id", "kind", "description", "required", "expectedText", "afterStepId",
+        "popup", "popupPackage", "popupButton")
+
     private data class Item(val indent: Int, val text: String)
 
     fun parse(input: String): TestTaskContract {
@@ -43,14 +46,14 @@ internal object YamlTestTaskParser {
                     val rest = line.removePrefix("- ").trim()
                     if (rest.isNotEmpty()) {
                         val (key, value) = split(rest)
-                        require(key in if (section == "steps") stepFields else setOf("id", "kind", "description", "required", "expectedText")) {
+                        require(key in if (section == "steps") stepFields else assertionFields) {
                             "Unknown YAML field '$key' in $section"
                         }
                         current[key] = value
                     }
                 } else {
                     val (key, value) = split(line)
-                    require(key in if (section == "steps") stepFields else setOf("id", "kind", "description", "required", "expectedText")) {
+                    require(key in if (section == "steps") stepFields else assertionFields) {
                         "Unknown YAML field '$key' in $section"
                     }
                     current?.set(key, value)
@@ -92,6 +95,13 @@ internal object YamlTestTaskParser {
                     description = scalar(it["description"].orEmpty()),
                     required = it["required"]?.let(::scalar)?.toBooleanStrictOrNull() ?: true,
                     expectedText = it["expectedText"]?.let(::scalar),
+                    afterStepId = it["afterStepId"]?.let(::scalar),
+                    popup = it["popup"]?.let(::scalar)?.let { raw ->
+                        TestPopupExpectation.entries.firstOrNull { mode -> mode.wire == raw }
+                            ?: error("popup must be required, forbidden or allowed")
+                    },
+                    popupPackage = it["popupPackage"]?.let(::scalar),
+                    popupButton = it["popupButton"]?.let(::scalar),
                 )
             },
             modelPolicy = TestModelPolicy(scalar(model["model"].orEmpty()), scalar(model["promptVersion"].orEmpty())),

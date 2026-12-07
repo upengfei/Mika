@@ -44,6 +44,11 @@ sealed interface Origin {
         override val policy get() = MODEL
     }
 
+    /** Local search selected the next operation from the verified test screen. */
+    data class ExplorationSearch(override val step: Int, val locatedSearchEntry: Boolean) : Origin {
+        override val policy get() = if (locatedSearchEntry) LOCATED_SEARCH_ENTRY else EXPLORATION_SEARCH
+    }
+
     /** do_steps 里的一步。 */
     data class Batch(override val step: Int) : Origin {
         override val policy get() = BATCH
@@ -57,6 +62,10 @@ sealed interface Origin {
     /** 经验回放的一步(不调模型)。 */
     data object Replay : Origin {
         override val step = 0
+        override val policy get() = REPLAY
+    }
+
+    data class TestReplay(override val step: Int) : Origin {
         override val policy get() = REPLAY
     }
 
@@ -75,6 +84,12 @@ sealed interface Origin {
             gatedByCaller = false, isolatedReads = false, actionCapMs = null, frames = Frames.Caller, routeTargets = true,
             recordsRefusal = true, refusals = RefusalStyle.Model,
         )
+        private val EXPLORATION_SEARCH = MODEL.copy(
+            source = "exploration_search", usesGrant = false, judgeWithoutGate = true, refuseUnresolved = true,
+        )
+        // A verified visual reference may point at a custom search control that has no accessibility node.
+        // Its screen hash is checked again by the tap tool. Approval and app restrictions still apply.
+        private val LOCATED_SEARCH_ENTRY = EXPLORATION_SEARCH.copy(refuseUnresolved = false)
         private val BATCH = OriginPolicy(
             "batch", usesGrant = false, judgeWithoutGate = true, refuseUnresolved = true, stopOnGuardWarning = false,
             gatedByCaller = false, isolatedReads = false, actionCapMs = null, frames = Frames.WhenChanged, routeTargets = true,

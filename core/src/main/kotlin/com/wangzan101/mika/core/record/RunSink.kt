@@ -7,6 +7,12 @@ interface RunSink {
     /** [png] 是第 [mediaId] 张存下的画面。 */
     fun media(mediaId: Int, png: ByteArray) {}
 
+    /** Evidence for an issue must survive the rolling queue used for ordinary frames. */
+    fun evidence(mediaId: Int, png: ByteArray): Boolean {
+        media(mediaId, png)
+        return false
+    }
+
     companion object {
         val NONE: RunSink = object : RunSink {
             override fun event(e: RunEvent) {}

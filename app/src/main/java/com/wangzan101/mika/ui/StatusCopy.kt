@@ -1,6 +1,21 @@
 package com.wangzan101.mika.ui
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalContext
 import com.wangzan101.mika.R
+import com.wangzan101.mika.confirm.ConfirmationNotifier
+import com.wangzan101.mika.core.agent.TaskState
+import com.wangzan101.mika.core.assembly.knownTools
+import com.wangzan101.mika.core.record.Redactor
+import com.wangzan101.mika.task.TaskService
+import com.wangzan101.mika.testworkspace.displayTestText
+import com.wangzan101.mika.ui.theme.MikaTheme
+import com.wangzan101.mika.ui.theme.MikaType
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.i18n.trPlural
 import com.wangzan101.mika.core.agent.RunProgress
@@ -13,6 +28,37 @@ import com.wangzan101.mika.core.shell.BuiltinShellFailure
 import com.wangzan101.mika.core.shell.BuiltinShellFix
 import com.wangzan101.mika.core.shell.BuiltinShellStatus
 import com.wangzan101.mika.ui.components.ValueTone
+
+@Composable
+internal fun RunLiveStatus(state: TaskState?, fallback: String = stringResource(R.string.timeline_running)) {
+    val context = LocalContext.current
+    val labels = remember { ToolLabels(knownTools()) }
+    val running = state as? TaskState.Running
+    val step = running?.step?.takeIf { it > 0 }
+    val status = when {
+        running == null -> state?.let {
+            val (title, detail) = TaskService.describe(it) { pkg -> ConfirmationNotifier.appLabel(context, pkg) }
+            if (detail.isBlank() || detail == title) title else "$title · $detail"
+        } ?: fallback
+        running.tool != null -> listOfNotNull(
+            running.tool?.let(labels::label),
+            (running.narration ?: running.reason)?.trim()?.takeIf(String::isNotBlank),
+        ).distinct().joinToString(" · ")
+        step != null -> stringResource(R.string.capsule_thinking)
+        else -> stringResource(R.string.runtime_preparing)
+    }
+    Column {
+        if (step != null) {
+            Text(stringResource(R.string.mp_run_current_step, step), style = MikaType.BodyStrong, color = MikaTheme.colors.ink)
+        }
+        Text(displayTestText(Redactor.text(status)), style = MikaType.Caption, color = MikaTheme.colors.ink2,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        running?.progress?.let {
+            Text(displayTestText(Redactor.text(StatusCopy.progress(it))), style = MikaType.Hint, color = MikaTheme.colors.ink3,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
 
 /** 设置页能直接做的修复动作。 */
 enum class Fix {

@@ -34,6 +34,7 @@ sealed interface ActionOutcome {
     data class Ran(
         val exec: ToolExecution, override val before: List<GuardVerdict>, val after: List<GuardVerdict>, val content: JsonObject,
         val durationMs: Long, val shotId: Int? = null, val picture: ByteArray? = null, val seen: ScreenSnapshot? = null,
+        val searchBoxVisible: Boolean = false,
     ) : ActionOutcome {
         val verdicts: List<GuardVerdict> get() = before + after
     }

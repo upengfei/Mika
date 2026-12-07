@@ -22,6 +22,8 @@ internal class RecordOrder(private val sink: RunSink) : RunSink {
 
     override fun media(mediaId: Int, png: ByteArray) = sink.media(mediaId, png)
 
+    override fun evidence(mediaId: Int, png: ByteArray): Boolean = sink.evidence(mediaId, png)
+
     private fun flush() {
         val out = synchronized(pending) { pending.toList().also { pending.clear() } }
         out.forEach(sink::event)

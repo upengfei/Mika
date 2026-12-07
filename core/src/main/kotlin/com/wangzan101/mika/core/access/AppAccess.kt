@@ -44,6 +44,7 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
                 "Reconsider the plan: if another app, screen, share target or web route can still achieve the user's goal, continue there. " +
                 "If this app is required, stop and tell the user plainly that this app is disabled in Settings > Application access and can be allowed there; do not repeat this error or show its code."
         "app_access_test_scope" -> "操作超出指定测试 App，或当前页面无法归属到指定 App。"
+        TEST_TARGET_ON_MAIN -> "被测应用已移到主屏，定时回归受阻。"
         TEST_TARGET_TIMEOUT -> "等待目标测试 App 超时，已重新核查一次。"
         TEST_TAP_UNVERIFIED -> "点击已发送，后续结果未核实。请查看目标应用当前页面。"
         TEST_ACTION_UNVERIFIED -> "操作已发送，后续目标窗口未能核实。"
@@ -56,6 +57,7 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
     },
 ) {
     companion object {
+        const val TEST_TARGET_ON_MAIN = "app_access_test_target_on_main"
         const val TEST_TARGET_TIMEOUT = "app_access_test_target_timeout"
         const val TEST_TAP_UNVERIFIED = "app_access_test_tap_unverified"
         const val TEST_ACTION_UNVERIFIED = "app_access_test_action_unverified"
@@ -65,15 +67,22 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
     }
 }
 
-/** Local to one tap call. Android can acknowledge input before a later window check fails. */
-internal class TestTapReceipt : AbstractCoroutineContextElement(Key) {
-    companion object Key : CoroutineContext.Key<TestTapReceipt>
+/** Local to one operation. Android can acknowledge input before a later window check fails. */
+internal class TestActionReceipt(private val onSent: () -> Unit) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<TestActionReceipt>
 
     var sent = false
+        private set
     var beforeFrame: ByteArray? = null
+
+    fun markSent() {
+        if (sent) return
+        sent = true
+        onSent()
+    }
 }
 
-/** Record an acknowledged Android tap before any readback or window checks. */
-suspend fun recordTestTapDispatch() {
-    currentCoroutineContext()[TestTapReceipt]?.sent = true
+/** Record an acknowledged Android operation before readback or window checks. */
+suspend fun recordTestActionDispatch() {
+    currentCoroutineContext()[TestActionReceipt]?.markSent()
 }

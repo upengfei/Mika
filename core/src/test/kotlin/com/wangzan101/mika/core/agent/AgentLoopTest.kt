@@ -25,6 +25,8 @@ import com.wangzan101.mika.core.uistate.ActionResult
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
+import com.wangzan101.mika.core.uistate.UiTreeNode
+import com.wangzan101.mika.core.uistate.UiWindowTree
 import com.wangzan101.mika.core.tool.FakeScreen
 import com.wangzan101.mika.core.testing.ScriptedScreen
 import com.wangzan101.mika.core.testing.Screen
@@ -49,6 +51,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import com.wangzan101.mika.core.testing.verb
 import com.wangzan101.mika.core.assembly.toolDispatcher
+import com.wangzan101.mika.core.vision.FRAME_A
+import com.wangzan101.mika.core.vision.JvmTestImageOps
+import com.wangzan101.mika.core.vision.VisionService
 
 /** 按脚本回复;脚本项是回复或要抛出的异常。 */
 /** 当看图模型用时默认按定位准度已验证([groundingVerified]);没验证的情形单独测。 */
@@ -827,6 +832,170 @@ class AgentLoopTest {
         assertTrue(m.requests.last().flatMap { it.parts }.filterIsInstance<Part.Text>().any {
             "no new content" in it.text && "Latest confirmed progress: 已收集 · 1 · 第 1 条" in it.text
         })
+    }
+
+    @Test fun explorationSearchUsesRecordedToolsBeforeReturningToTheModel() = runTest {
+        val trace = mutableListOf<RunEvent>()
+        val screen = AppListScreen()
+        val model = FakeModel(tools(call("phone_observe")), tools(call("phone_observe")), finish("已打开审批-新"))
+        val end = explorationSearchLoop(screen, model, trace).run("在工作台找到审批-新")
+
+        assertTrue(end is TaskState.Succeeded)
+        assertEquals(listOf("tap:@e1", "type:审批-新", "tap:@e2"), screen.actions)
+        assertEquals(3, model.requests.size)
+        assertTrue(model.requests[1].flatMap { it.parts }.filterIsInstance<Part.Text>().any {
+            "已在搜索结果中找到并打开「审批-新」" in it.text
+        })
+        val local = trace.filterIsInstance<RunEvent.ToolResult>().filter { it.source == "exploration_search" }
+        assertEquals(listOf("phone_tap", "phone_type_text", "phone_tap"), local.map { it.tool })
+        assertEquals(listOf(2, 3, 4), local.map { it.step })
+        assertTrue(trace.filterIsInstance<RunEvent.TestStepReview>().any { it.step == 4 && it.screenshotId != null })
+        assertFalse(trace.filterIsInstance<RunEvent.State>().any { it.name == "no_new_data" })
+    }
+
+    @Test fun explorationSearchReportsMissingOrDuplicateExactMatchesWithEvidence() = runTest {
+        for ((matches, expected) in listOf(0 to "未找到", 2 to "多个同名")) {
+            val trace = mutableListOf<RunEvent>()
+            val screen = AppListScreen(matches, nonClickableDuplicate = true)
+            val model = FakeModel(tools(call("phone_observe")))
+            val end = explorationSearchLoop(screen, model, trace).run("找到「审批-新」并打开")
+
+            assertTrue(end is TaskState.Failed && expected in end.reason)
+            assertEquals(listOf("tap:@e1", "type:审批-新"), screen.actions)
+            assertEquals(1, model.requests.size)
+            assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any {
+                expected in it.actual && it.screenshotId != null
+            })
+        }
+    }
+
+    @Test fun explorationSearchDoesNotTypeIntoAnUnrelatedFocusedField() = runTest {
+        val trace = mutableListOf<RunEvent>()
+        val screen = AppListScreen(unrelatedFocus = true)
+        val model = FakeModel(tools(call("phone_observe")), tools(call("phone_observe")), finish("已继续探索"))
+        val end = explorationSearchLoop(screen, model, trace).run("找到「审批-新」")
+
+        assertTrue(end is TaskState.Succeeded)
+        assertEquals(listOf("tap:@e1"), screen.actions)
+        assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any { "焦点" in it.actual && it.screenshotId != null && !it.blocked })
+    }
+
+    @Test fun explorationSearchRetriesVisualLocationBeforeReturningControl() = runTest {
+        val trace = mutableListOf<RunEvent>()
+        val screen = AppListScreen(visualEntry = true)
+        val model = FakeModel(tools(call("phone_observe")), tools(call("phone_observe")), finish("已继续探索"))
+        val box = finish("""{"bbox_2d":[100,55,900,105],"seen":"搜索应用"}""")
+        val vision = FakeModel(box, finish("否"), box, finish("否"))
+        val end = explorationSearchLoop(screen, model, trace, vision).run("找到「审批-新」并打开")
+
+        assertTrue(end is TaskState.Succeeded)
+        assertTrue(screen.actions.isEmpty())
+        assertEquals(2, trace.filterIsInstance<RunEvent.ToolResult>().count {
+            it.source == "exploration_search" && it.tool == "phone_find_visually"
+        })
+        assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any {
+            "搜索入口定位失败" in it.actual && it.screenshotId != null && !it.blocked
+        })
+        assertTrue(model.requests.drop(1).flatMap { it.flatMap(Message::parts) }.filterIsInstance<Part.Text>().any {
+            "搜索入口定位失败" in it.text
+        })
+    }
+
+    @Test fun explorationSearchUsesClickableParentAndRecognizesDedicatedSearchPage() = runTest {
+        val trace = mutableListOf<RunEvent>()
+        val screen = AppListScreen(entryInTree = true, dedicatedSearchPage = true)
+        val model = FakeModel(tools(call("phone_observe")), tools(call("phone_observe")), finish("已打开审批-新"))
+        val end = explorationSearchLoop(screen, model, trace).run("找到「审批-新」并打开")
+
+        assertTrue(end is TaskState.Succeeded)
+        assertEquals(listOf("tap:@e8", "type:审批-新", "tap:@e2"), screen.actions)
+    }
+
+    @Test fun explorationSearchTapsTheVerifiedCenterAfterVisualRetry() = runTest {
+        val trace = mutableListOf<RunEvent>()
+        val screen = AppListScreen(visualEntry = true)
+        val model = FakeModel(tools(call("phone_observe")), tools(call("phone_observe")), finish("已打开审批-新"))
+        val box = finish("""{"bbox_2d":[100,55,900,105],"seen":"搜索应用"}""")
+        val vision = FakeModel(box, finish("否"), box, finish("是"))
+        val end = explorationSearchLoop(screen, model, trace, vision).run("找到「审批-新」并打开")
+
+        assertTrue(end is TaskState.Succeeded)
+        assertEquals(listOf("tap:540,192", "type:审批-新", "tap:@e2"), screen.actions)
+        assertTrue(vision.requests[2].flatMap { it.parts }.filterIsInstance<Part.Text>().any { "正下方" in it.text })
+    }
+
+    private fun explorationSearchLoop(
+        screen: ScreenPort, model: FakeModel, trace: MutableList<RunEvent>, vision: FakeModel? = null,
+    ) = AgentLoop(model, toolDispatcher(screen, vision = vision?.let { VisionService(it, JvmTestImageOps) }), "BASE",
+            sink = object : RunSink {
+                override fun event(e: RunEvent) { trace += e }
+                override fun evidence(mediaId: Int, png: ByteArray) = png.isNotEmpty()
+            },
+            extensions = object : RunExtensions {
+                override fun explorationTarget(task: String) = "com.example.target"
+            })
+
+    private class AppListScreen(
+        private val matches: Int = 1,
+        private val unrelatedFocus: Boolean = false,
+        private val nonClickableDuplicate: Boolean = false,
+        private val visualEntry: Boolean = false,
+        private val entryInTree: Boolean = false,
+        private val dedicatedSearchPage: Boolean = false,
+    ) : ScreenPort by FakeScreen() {
+        val actions = mutableListOf<String>()
+        private var stage = 0
+        private var query = ""
+        private var snapshots = 0
+        private val search = UiElement("@e1", "button", "搜索应用", 200, 180,
+            listOf(0, 40, 900, 120), null, clickable = true, editable = false, scrollable = false)
+        private fun view(id: String): ScreenSnapshot {
+            val field = search.copy(role = "textbox", editable = true, focused = !dedicatedSearchPage, searchField = !unrelatedFocus,
+                placeholder = if (unrelatedFocus) "登录账号" else "搜索应用",
+                name = if (unrelatedFocus) "登录账号" else query.ifEmpty { "搜索应用" }, hint = query.isEmpty())
+            val elements = when (stage) {
+                0 -> when {
+                    visualEntry -> listOf(label("@e9", "常用应用设置", y = 20))
+                    entryInTree -> listOf(search.copy(ref = "@e8", name = ""))
+                    else -> listOf(search)
+                }
+                1 -> if (dedicatedSearchPage) listOf(label("@e9", "搜索"), field) else listOf(field)
+                2 -> listOf(field) + List(matches) { index ->
+                    button("@e${index + 2}", "审批-新", y = 200 + 100 * index)
+                        .let { if (index > 0 && nonClickableDuplicate) it.copy(clickable = false) else it }
+                }
+                else -> listOf(label("@e3", "待审批"))
+            }
+            val windows = if (stage == 0 && entryInTree) listOf(UiWindowTree(1, "application", 0, null,
+                "com.example.target", active = true, focused = true, nodes = listOf(
+                    UiTreeNode("button", search.bounds, ref = "@e8", clickable = true,
+                        children = listOf(UiTreeNode("text", search.bounds, text = "搜索应用")))
+                ))) else emptyList()
+            return ScreenSnapshot(id, "com.example.target", elements, 1080, 2400, windows = windows)
+        }
+        override suspend fun snapshot() = view("app-list-${++snapshots}")
+        override suspend fun peek() = view("peek")
+        override suspend fun screenshotPng() = if (visualEntry) FRAME_A else byteArrayOf(stage.toByte())
+        override suspend fun tapRef(ref: String, snapshotId: String): ActionResult {
+            actions += "tap:$ref"
+            if (stage == 0 && ref == if (entryInTree) "@e8" else "@e1") stage = 1
+            else if (stage == 2 && ref == "@e2") stage = 3
+            else return ActionResult.Failed("ref_expired")
+            return ActionResult.Ok(changed = true)
+        }
+        override suspend fun tapXY(x: Int, y: Int): ActionResult {
+            actions += "tap:$x,$y"
+            if (!visualEntry || stage != 0) return ActionResult.Failed("unexpected_tap")
+            stage = 1
+            return ActionResult.Ok(changed = true)
+        }
+        override suspend fun typeText(ref: String?, snapshotId: String?, text: String): ActionResult {
+            actions += "type:$text"
+            if (stage != 1 || ref != "@e1") return ActionResult.Failed("not_editable")
+            query = text
+            stage = 2
+            return ActionResult.Ok(changed = true, verification = com.wangzan101.mika.core.uistate.Verification.MATCH)
+        }
     }
 
     @Test fun runningStateCarriesStepAndNote() = runTest {

@@ -83,6 +83,7 @@ internal fun ToolContext.action(r: ActionResult): ToolExecution = when (r) {
         )
         ToolExecution(okObj {
             r.changed?.let { put("changed", it) }
+            if (r.centerRetried) put("centerRetried", true)
             r.appSwitched?.let { put("app_switched", it) }
             if (r.appSwitched != null && r.switchedByTarget) put("opened_by_target", true)
             if (r.relocated) put("relocated", true)

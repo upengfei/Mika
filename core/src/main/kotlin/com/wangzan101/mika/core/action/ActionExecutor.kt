@@ -1,7 +1,7 @@
 package com.wangzan101.mika.core.action
 
 import com.wangzan101.mika.core.access.AppAccessDenied
-import com.wangzan101.mika.core.access.TestTapReceipt
+import com.wangzan101.mika.core.access.TestActionReceipt
 import com.wangzan101.mika.core.tool.Risk
 import com.wangzan101.mika.core.gate.ConfirmationGate
 import com.wangzan101.mika.core.gate.Irreversible
@@ -35,6 +35,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import com.wangzan101.mika.core.tool.SubActions
 import com.wangzan101.mika.core.guard.OffScreenGuard
@@ -63,6 +64,7 @@ class ActionExecutor(
     autonomous: Boolean = false,
     /** 同一网站、App 里连着做对外动作(发送、提交)时两次之间的间隔(见 [OutwardPacing]);默认不等。 */
     private val pacing: OutwardPacing = OutwardPacing.Off,
+    internal val testReviewer: com.wangzan101.mika.core.verify.TestStepReviewer? = null,
 ) {
     private val decision = ConfirmDecision(tools, confirmations, approvals, recorder = recorder, provenance = provenance, selfPackage = selfPackage, autonomous = autonomous)
     private val pass = ActionPass()
@@ -88,30 +90,54 @@ class ActionExecutor(
         }
         // 之后的关卡、判定都按这次调用的那块屏(到这次调用结束)
         tools.aim(call.name, args)
-        val receipt = TestTapReceipt().takeIf { verb == Verb.Tap || verb == Verb.Back }
-        val unverifiedCode = if (verb == Verb.Back) AppAccessDenied.TEST_ACTION_UNVERIFIED else AppAccessDenied.TEST_TAP_UNVERIFIED
         val started = recorder.now()
+        var dispatched: RunEvent.ActionDispatched? = null
+        val receipt = if (tools.writesScreen(call.name)) TestActionReceipt {
+            val at = recorder.now()
+            val event = RunEvent.ActionDispatched(at, origin.step, call.name, call.id, (at - started).coerceAtLeast(0))
+            dispatched = event
+            recorder.event(event)
+        } else null
         try {
-            return if (receipt == null) aimed(call, origin, followUp, reads, args, offScreen, verb)
-            else withContext(receipt) { aimed(call, origin, followUp, reads, args, offScreen, verb) }
+            val outcome = if (receipt == null) aimed(call, origin, followUp, reads, args, offScreen, verb)
+                else withContext(receipt) { aimed(call, origin, followUp, reads, args, offScreen, verb) }
+            if (outcome is ActionOutcome.Ran) dispatched?.let { sent ->
+                val at = recorder.now()
+                val error = (outcome.content["error"] as? JsonPrimitive)?.contentOrNull
+                    ?: "window_check_incomplete".takeIf { outcome.content["ok"] != JsonPrimitive(true) }
+                recorder.event(RunEvent.ActionVerification(at, origin.step, call.id, (at - sent.atMs).coerceAtLeast(0), error))
+            }
+            if (outcome is ActionOutcome.Ran && shouldReview(call.name, offScreen, verb)) {
+                val review = recordTestReview(call, origin, verb, args, outcome.exec)
+                return outcome.copy(searchBoxVisible = review.searchBoxVisible)
+            }
+            return outcome
         } catch (e: AppAccessDenied) {
-            if (e.code == AppAccessDenied.TEST_TAP_UNVERIFIED || e.code == AppAccessDenied.TEST_ACTION_UNVERIFIED) throw e
-            if (receipt?.sent == true) {
-                val stopped = AppAccessDenied(unverifiedCode, e.packageName)
+            if (e.code == AppAccessDenied.TEST_ACTION_UNVERIFIED) throw e
+            val sent = dispatched
+            if (sent != null && receipt != null) {
+                val stopped = AppAccessDenied(AppAccessDenied.TEST_ACTION_UNVERIFIED, e.packageName).apply { initCause(e) }
                 val content = buildJsonObject {
                     put("ok", false); put("error", stopped.code); put("message", stopped.message)
                     put("executed", true); put("retryable", false); put("verificationError", e.code)
                 }
                 if (origin.policy.recordsRefusal) followUp.refused(content)
                 val shot = receipt.beforeFrame?.let(recorder::saveFrame)
-                recorder.result(origin.step, call.name, verb, content, content, null, shot,
-                    recorder.now() - started, origin.policy.source, call.id)
-                if (verb == Verb.Back) {
-                    recorder.event(RunEvent.ActionVerification(recorder.now(), origin.step, call.id, null, e.code, shot))
+                val operation = buildJsonObject {
+                    put("ok", true)
+                    put("executed", true)
+                    put("retryable", false)
                 }
+                val at = recorder.now()
+                recorder.result(origin.step, call.name, verb, operation, JsonObject(emptyMap()), null, shot,
+                    sent.durationMs ?: 0L, origin.policy.source, call.id)
+                recorder.event(RunEvent.ActionVerification(at, origin.step, call.id, (at - sent.atMs).coerceAtLeast(0), e.code, shot))
+                testReviewer?.review(recorder, origin.step, call.id, testDescription(verb, args), "unverified",
+                    receipt.beforeFrame, null, "操作已发送，目标窗口无法核实")
                 // Stop the run, including batch and replay paths that can otherwise fall back to the model.
-                throw stopped
+                throw if (e.code == AppAccessDenied.TEST_TARGET_ON_MAIN) e else stopped
             }
+            if (e.code == AppAccessDenied.TEST_TARGET_ON_MAIN) throw e
             val content = buildJsonObject {
                 put("ok", false); put("error", e.code); put("message", e.message); put("retryable", false)
                 e.packageName?.let { put("package", it) }
@@ -279,8 +305,8 @@ class ActionExecutor(
                 guards.pageChanged()
             }
         }
-        val tap = currentCoroutineContext()[TestTapReceipt]?.takeIf { s.verb == Verb.Tap && it.sent }
-        val tapRoute = if (tap != null && policy.routeTargets) routeTarget(call, s.verb, s.origin, resolved) else null
+        val dispatched = currentCoroutineContext()[TestActionReceipt]?.sent == true
+        val dispatchedRoute = if (dispatched && policy.routeTargets) routeTarget(call, s.verb, s.origin, resolved) else null
         val (exec, content) = s.followUp.present(resolved, s.before + after)
 
         // 画面:模型单步交给调用方按它的顺序存;子步界面变了才当场存;回放不存
@@ -291,18 +317,70 @@ class ActionExecutor(
             Frames.None -> null
         }
         recorder.result(n, call.name, s.verb, content, exec.record, exec.changed, shotId, durationMs, policy.source, call.id, exec.waitMs)
-        if (recorder.savesScreens) exec.playback?.let { capture ->
-            val beforeId = capture.before?.let(recorder::saveFrame)
-            val afterId = capture.after?.let(recorder::saveFrame)
-            recorder.event(RunEvent.TaskPlayback(recorder.now(), n, call.name, call.id, beforeId, afterId,
-                capture.mark, exec.content["ok"] == JsonPrimitive(true), policy.source))
-        }
+        if (!shouldReview(call.name, s.offScreen, s.verb)) recordPlayback(call, s.origin, exec)
         ActivityRecord.of(tools, call.name, s.args, exec, n, policy.source, call.id, recorder.now(), s.outward)?.let(recorder::event)
         if (policy.frames == Frames.WhenChanged && shotId != null) recorder.event(RunEvent.Media(recorder.now(), shotId, n, RunEvent.placeLabel(exec.place)))
-        val route = if (tap != null) tapRoute else if (policy.routeTargets) routeTarget(call, s.verb, s.origin, exec) else null
+        val route = if (dispatched) dispatchedRoute else if (policy.routeTargets) routeTarget(call, s.verb, s.origin, exec) else null
         route?.event?.let(recorder::event)
         s.traced?.let { recorder.event(RunEvent.State(recorder.now(), "gate_unresolved", "${call.name} $it")) }
         return ActionOutcome.Ran(exec, s.before, after, content, durationMs, shotId.takeIf { picture != null }, picture, route?.seen)
+    }
+
+    private fun shouldReview(tool: String, offScreen: Boolean, verb: Verb?): Boolean =
+        testReviewer != null && !offScreen && (tools.writesScreen(tool) || verb in setOf(Verb.Observe, Verb.ListElements, Verb.Query))
+
+    private suspend fun recordTestReview(call: Part.ToolCall, origin: Origin, verb: Verb?, args: JsonObject, exec: ToolExecution):
+        com.wangzan101.mika.core.verify.TestStepReviewer.Review {
+        val reviewer = requireNotNull(testReviewer)
+        val capture = exec.playback
+        val ok = exec.content["ok"] == JsonPrimitive(true)
+        val reviewFrame = capture?.after ?: exec.frame ?: exec.image ?: if (ok) {
+            withTimeoutOrNull(1_200L) {
+                try {
+                    tools.interfaces.peek()?.takeIf { it.hasWindow && !it.protected && it.captureError == null }
+                        ?.let { tools.interfaces.evidenceFrame() }
+                } catch (_: AppAccessDenied) {
+                    null
+                }
+            }
+        } else null
+        val reviewedShots = reviewer.review(
+            recorder, origin.step, call.id, testDescription(verb, args, tools.interfaces.lastActionTarget()?.first?.name),
+            when {
+                !ok -> "failed"
+                exec.changed == false -> "unchanged"
+                else -> "observed"
+            },
+            capture?.before, reviewFrame,
+        )
+        recordPlayback(call, origin, exec, reviewedShots.beforeId to reviewedShots.afterId)
+        return reviewedShots
+    }
+
+    private fun recordPlayback(call: Part.ToolCall, origin: Origin, exec: ToolExecution, reviewedShots: Pair<Int?, Int?>? = null) {
+        val capture = exec.playback
+        if (recorder.savesScreens && capture != null) {
+            val beforeId = if (reviewedShots != null) reviewedShots.first else capture.before?.let(recorder::saveFrame)
+            val afterId = if (reviewedShots != null) reviewedShots.second else capture.after?.let(recorder::saveFrame)
+            recorder.event(RunEvent.TaskPlayback(recorder.now(), origin.step, call.name, call.id, beforeId, afterId,
+                capture.mark, exec.content["ok"] == JsonPrimitive(true), origin.policy.source))
+        }
+    }
+
+    private fun testDescription(verb: Verb?, args: JsonObject, target: String? = null): String {
+        val action = when (verb) {
+            Verb.LaunchApp -> "打开应用"
+            Verb.Tap -> "点击"
+            Verb.TypeText -> "输入文字"
+            Verb.ClearText -> "清空文字"
+            Verb.Scroll -> "滚动"
+            Verb.Swipe -> "滑动"
+            Verb.Back -> "返回"
+            Verb.Observe, Verb.ListElements, Verb.Query -> "核查当前页面"
+            else -> "操作界面"
+        }
+        val label = target ?: (args["element"] as? JsonPrimitive)?.contentOrNull
+        return listOfNotNull(action, label?.takeIf(String::isNotBlank)).joinToString(" · ")
     }
 
     private suspend fun execute(s: Step, sub: SubActions?): ToolExecution {

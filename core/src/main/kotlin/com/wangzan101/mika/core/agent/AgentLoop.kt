@@ -20,6 +20,8 @@ import com.wangzan101.mika.core.action.Origin
 import com.wangzan101.mika.core.action.Presented
 import com.wangzan101.mika.core.action.Refusals
 import com.wangzan101.mika.core.access.AppAccessDenied
+import com.wangzan101.mika.core.record.ExplorationIssueKind
+import com.wangzan101.mika.core.run.waitOrSteer
 import com.wangzan101.mika.core.model.Author
 import com.wangzan101.mika.core.gate.ConfirmationGate
 import com.wangzan101.mika.core.gate.ConfirmationRequest
@@ -71,11 +73,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -89,9 +93,11 @@ import com.wangzan101.mika.core.userscreen.UserScreenSource
 import com.wangzan101.mika.core.general.HISTORY_READ
 import com.wangzan101.mika.core.general.VIEW_USER_SCREEN
 
+private val APP_SEARCH_ENTRY_VERBS = setOf(Verb.Observe, Verb.ListElements, Verb.Query, Verb.Tap, Verb.Scroll, Verb.Swipe)
+
 private val EXPLORATION_VERBS = setOf(
     Verb.LaunchApp, Verb.Observe, Verb.ListElements, Verb.Query, Verb.Tap, Verb.TypeText,
-    Verb.ClearText, Verb.Scroll, Verb.Swipe, Verb.Back, Verb.Wait, Verb.AskUser,
+    Verb.ClearText, Verb.Scroll, Verb.Swipe, Verb.Back, Verb.Wait, Verb.AskUser, Verb.FindVisually,
     Verb.HandToUser, Verb.RequestConfirmation, Verb.EndNotDone,
 )
 
@@ -197,6 +203,7 @@ class AgentLoop(
     private val modelChainProviderIds: List<String?> = emptyList(),
     private val trace: RunTrace? = null,
     private val extensions: RunExtensions = RunExtensions.None,
+    private val testVision: ChatModel? = null,
 ) {
     init {
         require(maxSteps > 0) { "maxSteps must be positive" }
@@ -336,8 +343,8 @@ class AgentLoop(
             if (!cancelRequested) throw e
             TaskState.Cancelled
         } catch (e: AppAccessDenied) {
-            if (e.code != AppAccessDenied.TEST_TAP_UNVERIFIED && e.code != AppAccessDenied.TEST_ACTION_UNVERIFIED) throw e
-            TaskState.Failed(requireNotNull(e.message), FailKind.Environment)
+            if (e.code != AppAccessDenied.TEST_ACTION_UNVERIFIED) throw e
+            TaskState.Failed("操作后的目标窗口未能核实，测试已结束。", FailKind.Environment, FailureCode.TestWindowUnverified)
         } finally {
             job = null
             user.clear()
@@ -431,6 +438,11 @@ class AgentLoop(
         tools.preload(task, priorTurns.lastOrNull()?.groups.orEmpty()).forEach { emit(RunEvent.State(now(), "tools_preloaded", it)) }
         var openGroups = tools.expanded
         val explorationTarget = extensions.explorationTarget(task)
+        val lookupGoal = explorationTarget != null && task.lineSequence().takeWhile { !it.startsWith("Test task id:") }
+            .any { Regex("找|搜|查找|\\b(find|search|locate)\\b", RegexOption.IGNORE_CASE).containsMatchIn(it) }
+        val appSearch = explorationTarget?.let { ExplorationAppSearch.forTask(it, task) }
+        var searchRecoveryUsed = false
+        var searchHintGiven = false
         val batchSpec = BatchRunner.spec(tools.batchable()).takeIf { flags.batchSteps && explorationTarget == null }
         fun keep(s: ToolSpec): Boolean {
             val verb = tools.verb(s.name)
@@ -453,9 +465,13 @@ class AgentLoop(
         refreshOffer()
         val guards = OperationGuards(maxSteps)
         val recorder = ActionRecorder(sink, clock, saveScreen = { id, png -> sink.media(id, png) })
+        val exploration = explorationTarget?.let { ExplorationEvidence(it, task, tools, sink, recorder::nextShot, ::now) }
+        val testReviewer = if (explorationTarget != null || extensions.fixedRegression(task)) {
+            com.wangzan101.mika.core.verify.TestStepReviewer(tools, testVision, task)
+        } else null
         val executor = ActionExecutor(tools, guards, confirmations, gate = ::awaitGate, recorder = recorder, offScreen = tools.offScreenGuard(), approvals = approvals,
             provenance = provenance,
-            selfPackage = selfPackage, autonomous = autonomous, pacing = outwardPacing)
+            selfPackage = selfPackage, autonomous = autonomous, pacing = outwardPacing, testReviewer = testReviewer)
         var emptyNudged = false
         // 调过工具才有可核对的材料;交给用户付款和放行过对外动作一样,回答要另请核查
         var acted = false
@@ -513,6 +529,19 @@ class AgentLoop(
         val track = StepTrack()
         var completion = CompletionPlan()
         val newData = NewDataTracker()
+        suspend fun reportSearchFailure(
+            step: Int,
+            failure: ExplorationAppSearch.Failure,
+            screen: com.wangzan101.mika.core.uistate.ScreenSnapshot?,
+        ): TaskState.Failed? {
+            exploration?.issue(step, ExplorationIssueKind.CannotVerify, failure.message, screen = screen,
+                blocked = !failure.canContinue)
+            if (!failure.canContinue) return TaskState.Failed(failure.message, FailKind.GaveUp)
+            newData.startRecovery()
+            history += ctx.notice("exploration_search",
+                "${failure.message} 自动搜索已结束。请依据最新页面继续原测试，核实搜索控件后再输入。")
+            return null
+        }
         fun progressState() = completion.metric?.state()
         fun progressText(raw: String): String {
             val parsed = CompletionPlanBlock.extract(raw)
@@ -568,14 +597,43 @@ class AgentLoop(
         }
 
         for (step in 1..maxSteps) {
-            appendSteers(history, inbox)
+            if (appendSteers(history, inbox)) appSearch?.cancel()
             if (maxSteps != Int.MAX_VALUE) TurnPolicy.beforeStep(TurnSnapshot(step, maxSteps))?.let { history += ctx.notice(it.source, it.text) }
             appendRuntimeState(history, place, labels, step)
             _state.value = TaskState.Running(step, note, progress = progressState())
             refreshOffer()
+            val localCall = appSearch?.takeIf { it.active }?.let { search ->
+                suspend fun searchScreen() =
+                    if (search.requiresRegisteredScreen) tools.interfaces.actionSnapshot() else exploration?.read()
+                val registered = waitOrSteer {
+                    var screen = searchScreen()
+                    // Use the same registered screen for the readiness check and the next action.
+                    withTimeoutOrNull(2_000) {
+                        while (search.waitingForScreen(screen)) {
+                            delay(200)
+                            screen = searchScreen()
+                        }
+                    }
+                    Result.success(screen)
+                }
+                val screen = registered?.getOrNull()
+                if (appendSteers(history, inbox) || registered == null) search.cancel()
+                val call = search.next(step, screen) { verb ->
+                    tools.index.nameOf(verb, "phone")?.takeIf { name -> specs.any { it.name == name } }
+                }
+                search.takeFailure()?.let { failure ->
+                    reportSearchFailure(step, failure, screen)?.let { return it }
+                }
+                search.openedNotice()?.let { notice ->
+                    emit(RunEvent.State(now(), "exploration_search_opened", Redactor.text(notice)))
+                    history += ctx.notice("exploration_search", notice)
+                }
+                call
+            }
             var asked = now()
             val routed = try {
-                routedOrRedirect(inbox, history, specs, track, step, { asked = it }, previewFor(step))
+                if (localCall != null) ModelReply(listOf(localCall), StopReason.ToolUse, null) to model
+                else routedOrRedirect(inbox, history, specs, track, step, { asked = it }, previewFor(step))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -587,7 +645,7 @@ class AgentLoop(
             }
             var (reply, used) = routed
             val proposed = reply.parts.filterIsInstance<Part.ToolCall>().firstOrNull()
-            if (provenance.origin == RunOrigin.Ui && intentGate != null && proposed != null &&
+            if (localCall == null && provenance.origin == RunOrigin.Ui && intentGate != null && proposed != null &&
                 tools.verb(proposed.name).let { it !in DISCUSSION_LOOKUP_VERBS && it !in MEMORY_WRITE_VERBS }) {
                 if (!intentAssessed) intent = assessIntent()
                 if (intent == IntentGate.Intent.Discuss) {
@@ -601,9 +659,11 @@ class AgentLoop(
                 }
             }
             val rawText = reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }.trim()
-            val text = progressText(rawText)
+            val text = if (localCall == null) progressText(rawText) else "应用内搜索"
             val cleanParts = cleanReplyParts(reply.parts, text)
-            history += Message(Role.Assistant, cleanParts, Author.Mika).also { caller.noteReply(it, used, reply.usage) }
+            history += Message(Role.Assistant, cleanParts, Author.Mika).also {
+                if (localCall == null) caller.noteReply(it, used, reply.usage)
+            }
             val calls = reply.parts.filterIsInstance<Part.ToolCall>()
             note = text.ifEmpty { calls.firstOrNull()?.name ?: note }
             val tool = calls.firstOrNull()?.name
@@ -616,12 +676,15 @@ class AgentLoop(
             _state.value = TaskState.Running(step, note, tool, progress = progressState(), reason = reason, narration = narration,
                 preview = text.takeIf { streamReplies && calls.isEmpty() && it.isNotEmpty() })
             // 带调用的回复等执行完再记:要看端口是否报告了密码框
-            fun recordReply(argsJson: String?) = emit(RunEvent.ModelReply(
-                now(), step, RunEvent.clip(Redactor.text(text)), tool, argsJson,
-                reply.usage?.inputTokens, reply.usage?.outputTokens, reply.usage?.cachedInputTokens, latencyMs,
-                if (caller.recordRoles) used.name else null, if (caller.recordRoles) caller.roleOf(used) else null, retryWaitMs = retryWaitMs,
-                repliedAtMs = repliedAtMs,
-            ))
+            fun recordReply(argsJson: String?) {
+                if (localCall != null) return
+                emit(RunEvent.ModelReply(
+                    now(), step, RunEvent.clip(Redactor.text(text)), tool, argsJson,
+                    reply.usage?.inputTokens, reply.usage?.outputTokens, reply.usage?.cachedInputTokens, latencyMs,
+                    if (caller.recordRoles) used.name else null, if (caller.recordRoles) caller.roleOf(used) else null,
+                    retryWaitMs = retryWaitMs, repliedAtMs = repliedAtMs,
+                ))
+            }
 
             if (calls.isEmpty()) {
                 track.after(null, ok = false, guard = false, changed = null, recovery = false, app = null)
@@ -698,10 +761,28 @@ class AgentLoop(
                 }.toString(), isError = true)
             }
             val args = parseArgs(first.argsJson)
+            val verb = tools.verb(first.name)
+            val beforeScreen = exploration?.takeIf {
+                verb !in setOf(Verb.LaunchApp, Verb.EndNotDone, Verb.AskUser, Verb.Wait, Verb.HandToUser, Verb.RequestConfirmation)
+            }?.read()
 
-            if (explorationTarget != null && !canExplore(first, explorationTarget)) {
+            if (explorationTarget != null && !canExplore(first, explorationTarget, beforeScreen)) {
                 emit(RunEvent.State(now(), "mp_exploration_scope", "操作被测试范围拦截"))
+                exploration?.issue(step, ExplorationIssueKind.CannotVerify, "当前窗口不可核实或操作超出测试范围",
+                    expected = "在指定目标应用内操作", screen = beforeScreen, blocked = true)
                 return TaskState.Failed("探索已停止：操作超出指定测试 App 或当前页面不可核验。", FailKind.Guard)
+            }
+            val tapTarget = if (exploration != null && verb == Verb.Tap) exploration.tapTarget(first.name, args, beforeScreen) else null
+            if (exploration?.isUnverifiedRepeat(tapTarget) == true) {
+                val reason = "上一次操作结果尚未确认，停止重复提交。"
+                exploration.issue(step, ExplorationIssueKind.CannotVerify, reason, screen = beforeScreen, blocked = true)
+                return TaskState.Failed(reason, FailKind.Guard)
+            }
+            if (exploration != null && beforeScreen != null && tools.writesScreen(first.name)) {
+                val hasPopup = exploration.popupList(beforeScreen).isNotEmpty()
+                if (hasPopup) exploration.observe(step, beforeScreen)
+                val blocked = exploration.blockedByPopup(step, verb, tapTarget, beforeScreen)
+                if (blocked != null) return blocked
             }
             // 用户刚同意的那一步要单独做:批里的步不带同意,混进去会被关卡拦下,同意也可能被别的步用掉或作废
             if (((flags.batchSteps && first.name == DO_STEPS_TOOL) || tools.composite(first.name)) && confirmations?.hasGrant == true) {
@@ -727,13 +808,12 @@ class AgentLoop(
                 continue
             }
 
-            val verb = tools.verb(first.name)
             val offScreen = tools.offScreen(first.name)
             val running = TaskState.Running(step, note, tool, progress = progressState(), reason = reason, narration = narration)
             gateState = running
             var advice: String? = null
             var waitsForUser = false
-            val action = executor.run(first, Origin.Model(step), object : FollowUp {
+            val followUp = object : FollowUp {
                 override suspend fun resolve(exec: ToolExecution): ToolExecution? {
                     var e = exec
                     (e.outcome as? Outcome.Confirm)?.let { e = user.confirm(it, step, running) }
@@ -774,7 +854,24 @@ class AgentLoop(
                 // 不在屏上、要问的一步(会改动东西的 root 命令):用和付款同一张确认卡片当场问,申报就是这一步本身
                 override suspend fun approve(request: ConfirmationRequest): ToolExecution =
                     user.confirm(Outcome.Confirm(request, request.app), step, running)
-            })
+            }
+            val origin = if (localCall == null) Origin.Model(step)
+            else Origin.ExplorationSearch(step, locatedSearchEntry = appSearch?.tappingLocatedEntry == true)
+            val action = try {
+                if (exploration != null && tools.writesScreen(first.name) && verb != Verb.LaunchApp) {
+                    exploration.whileActing(step) { executor.run(first, origin, followUp) }
+                } else executor.run(first, origin, followUp)
+            } catch (e: AppAccessDenied) {
+                exploration?.issue(step, ExplorationIssueKind.CannotVerify, "操作后的目标窗口无法核实",
+                    expected = "在指定目标应用内观察操作结果", screen = exploration.read(), blocked = true)
+                throw e
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                exploration?.issue(step, ExplorationIssueKind.Error, "操作执行出错（${e.javaClass.simpleName}）",
+                    screen = exploration.read(), blocked = true)
+                throw e
+            }
             val ran = when (action) {
                 is ActionOutcome.Cancelled -> return TaskState.Cancelled
                 is ActionOutcome.Refused -> {
@@ -782,8 +879,23 @@ class AgentLoop(
                         recordReply(Redactor.args(tools.verb(first.name), first.argsJson, secretField = true))
                         return StopRules.guard(it)
                     }
+                    if (localCall != null) {
+                        if (action.code == "target_unresolved" && appSearch?.onUnresolvedTarget() == true) {
+                            followUp.refused(action.content)
+                            recorder.result(step, first.name, verb, action.content, args, null, null, 0,
+                                origin.policy.source, first.id)
+                            appSearch.takeFailure()?.let { reportSearchFailure(step, it, exploration?.read()) }
+                            continue
+                        }
+                        val reason = "应用内搜索操作未通过窗口或操作核查（${action.code}）。"
+                        exploration?.issue(step, ExplorationIssueKind.CannotVerify, reason, screen = exploration.read(), blocked = true)
+                        return TaskState.Failed(reason, FailKind.Guard)
+                    }
                     // 应用权限拒绝已经由执行入口作为工具结果交给模型:不结束任务,让模型换路线或向用户说明
                     if (AppAccessDenied.isAppAccessCode(action.code)) {
+                        val blocked = action.code == AppAccessDenied.TEST_TARGET_TIMEOUT || action.code == "app_access_test_scope"
+                        exploration?.issue(step, ExplorationIssueKind.CannotVerify,
+                            "目标窗口核查未通过（${action.code}）", screen = exploration.read(), blocked = blocked)
                         if (action.code == AppAccessDenied.TEST_TARGET_TIMEOUT || action.code == "app_access_test_scope") {
                             val packageName = (action.content["package"] as? JsonPrimitive)?.contentOrNull
                             throw AppAccessDenied(action.code, packageName)
@@ -801,10 +913,62 @@ class AgentLoop(
             }
             val exec = ran.exec
             val noNewData = newData.after(verb, exec)
-            if (noNewData) emit(RunEvent.State(now(), "no_new_data", NewDataTracker.LIMIT.toString()))
+            var recoverSearch = false
             if (verb == Verb.HandToUser && (args["reason"] as? JsonPrimitive)?.contentOrNull == PAYMENT) paymentHandedOver = true
             val isError = (exec.content["ok"] as? JsonPrimitive)?.booleanOrNull == false
             noteResultEvents(verb, exec.content)
+            if (exploration != null && verb != Verb.EndNotDone &&
+                (isError || !offScreen && verb !in setOf(Verb.AskUser, Verb.HandToUser, Verb.RequestConfirmation))
+            ) {
+                val observedScreen = ran.seen ?: exploration.read()
+                val hasSearch = ran.searchBoxVisible || observedScreen?.elements.orEmpty().any { element ->
+                    !element.secret && (element.searchField || (element.editable || element.clickable) &&
+                        listOfNotNull(element.name, element.placeholder).any {
+                            it.startsWith("搜索") || it.startsWith("查找") || it.startsWith("search", ignoreCase = true)
+                        })
+                }
+                if (localCall != null) {
+                    if ((exec.content["error"] as? JsonPrimitive)?.contentOrNull == com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE) {
+                        appSearch?.cancel()
+                        continue
+                    }
+                    appSearch?.after(exec.content)
+                    appSearch?.takeFailure()?.let { failure ->
+                        reportSearchFailure(step, failure, observedScreen)?.let { return it }
+                        recoverSearch = true
+                    }
+                } else if (!isError && verb in APP_SEARCH_ENTRY_VERBS &&
+                    appSearch?.arm(observedScreen) == true
+                ) {
+                    newData.startRecovery()
+                    recoverSearch = true
+                    emit(RunEvent.State(now(), "exploration_search_started", "已发现应用搜索入口"))
+                } else if (appSearch == null && lookupGoal && hasSearch && verb in APP_SEARCH_ENTRY_VERBS &&
+                    (!searchHintGiven || (noNewData && !searchRecoveryUsed))
+                ) {
+                    val locate = if (specs.any { tools.verb(it.name) == Verb.FindVisually }) {
+                        "读屏没有该控件时，用视觉定位查找这一个搜索框，再点击定位结果。"
+                    } else "按当前读屏定位搜索框。"
+                    history += ctx.notice("exploration_search",
+                        "当前页面可使用搜索。若用户要求查找的入口还没确认，请优先用此处的搜索框，输入任务里的完整名称，再读取并核实结果。$locate 不要反复读取同一页面。仅在工具记录确认命中并打开后，才报告找到了该入口。")
+                    searchHintGiven = true
+                    if (noNewData) {
+                        searchRecoveryUsed = true
+                        recoverSearch = true
+                        newData.startRecovery()
+                        emit(RunEvent.State(now(), "exploration_search_retry", "发现搜索框，尝试应用内搜索"))
+                    }
+                }
+                if (isError) {
+                    val detail = (exec.content["message"] as? JsonPrimitive)?.contentOrNull
+                        ?: (exec.content["error"] as? JsonPrimitive)?.contentOrNull ?: "操作未成功"
+                    exploration.issue(step, ExplorationIssueKind.Error, detail, screen = observedScreen)
+                }
+                val unverified = exploration.observe(step, observedScreen,
+                    action = tapTarget?.takeUnless { isError }?.name, before = beforeScreen, changed = exec.changed,
+                    frame = ran.picture?.takeIf { ran.seen == null || exec.place?.name == explorationTarget })
+                if (unverified != null) return unverified
+            }
             if (explorationTarget != null && verb == Verb.LaunchApp && isError) {
                 val error = (exec.content["error"] as? JsonPrimitive)?.contentOrNull
                 val reason = when (error) {
@@ -833,6 +997,9 @@ class AgentLoop(
                     appendSteers(history, inbox)
                     continue
                 }
+                if (exploration != null && end is TaskState.Failed && !isError) {
+                    exploration.issue(step, ExplorationIssueKind.CannotVerify, end.reason, screen = exploration.read(), blocked = true)
+                }
                 return end
             }
 
@@ -846,12 +1013,19 @@ class AgentLoop(
                 // 同一份知识不会重复注入
                 is KnowledgeLookup.Site -> if (visitedSites.add(lookup.host)) knowledge?.byDomain(lookup.host).let { injectKnowledge(history, it) }
             }
-            if (completion.complete) return finalTurn(task, history, specs, step + 1, labels, place, recorder, facts(), inbox, Closeout.Completed, completion)
-            if (noNewData) return finalTurn(task, history, specs, step + 1, labels, place, recorder, facts(), inbox, Closeout.NoNewData, completion)
+            if (completion.complete && appSearch?.active != true && !recoverSearch) return finalTurn(task, history, specs, step + 1, labels, place, recorder, facts(), inbox, Closeout.Completed, completion)
+            if (noNewData && !recoverSearch) {
+                emit(RunEvent.State(now(), "no_new_data", NewDataTracker.LIMIT.toString()))
+                return finalTurn(task, history, specs, step + 1, labels, place, recorder, facts(), inbox, Closeout.NoNewData, completion)
+            }
         }
         appendSteers(history, inbox)
         refreshOffer()
-        if (explorationTarget != null) return TaskState.Failed("AI 探索已达到本次设置的 $maxSteps 步上限。", FailKind.StepLimit)
+        if (exploration != null) {
+            val reason = "AI 探索已达到本次设置的 $maxSteps 步上限。"
+            exploration.issue(maxSteps, ExplorationIssueKind.CannotVerify, reason, screen = exploration.read(), blocked = true)
+            return TaskState.Failed(reason, FailKind.StepLimit)
+        }
         return finalTurn(task, history, specs, maxSteps + 1, labels, place, recorder, facts(), inbox)
     }
 
@@ -1007,7 +1181,7 @@ class AgentLoop(
             try {
                 runner.run(steps, first.id, step)
             } catch (e: AppAccessDenied) {
-                if (e.code == AppAccessDenied.TEST_TAP_UNVERIFIED || e.code == AppAccessDenied.TEST_ACTION_UNVERIFIED) {
+                if (e.code == AppAccessDenied.TEST_ACTION_UNVERIFIED) {
                     recordReply(BatchRunner.redactArgs(first.argsJson))
                     val content = buildJsonObject { put("ok", false); put("error", e.code); put("message", e.message) }
                     emit(RunEvent.ToolResult(now(), step, first.name, content.toString(), null, null, now() - started,
@@ -1094,7 +1268,7 @@ class AgentLoop(
      * 步数用完后最后给一轮,工具只剩 end_not_done:做完了就用文字回答(照样核对,但不再退回,没对上的标成未确认),
      * 做不成就如实说查过什么。这一轮什么也没给(或被截断)仍算步数用完。
      */
-    private suspend fun canExplore(call: Part.ToolCall, target: String): Boolean {
+    private fun canExplore(call: Part.ToolCall, target: String, snapshot: com.wangzan101.mika.core.uistate.ScreenSnapshot?): Boolean {
         val verb = tools.verb(call.name)
         if (verb !in EXPLORATION_VERBS) return false
         if (verb == Verb.LaunchApp) {
@@ -1102,8 +1276,7 @@ class AgentLoop(
             return (args["package"] as? JsonPrimitive)?.contentOrNull == target && args["user"] == null
         }
         if (verb in setOf(Verb.EndNotDone, Verb.AskUser, Verb.Wait, Verb.HandToUser, Verb.RequestConfirmation)) return true
-        val snapshot = tools.interfaces.peek() ?: return false
-        return !snapshot.protected && snapshot.packageName == target
+        return snapshot != null && !snapshot.protected && snapshot.hasWindow && snapshot.captureError == null && snapshot.packageName == target
     }
 
     private suspend fun finalTurn(
@@ -1194,7 +1367,9 @@ class AgentLoop(
     private fun ended(end: TaskState?): RunEvent.TaskEnded = when (end) {
         // 核对过却没能核实(含标成未确认的):记成 unverified,和评测、对话记录同一个说法
         is TaskState.Succeeded -> RunEvent.TaskEnded(now(), if (end.doubtful) "unverified" else "succeeded", Redactor.text(end.answer))
-        is TaskState.Failed -> RunEvent.TaskEnded(now(), "failed", Redactor.text(end.reason), end.kind.name.lowercase())
+        is TaskState.Failed -> RunEvent.TaskEnded(now(),
+            if (end.code == FailureCode.TestWindowUnverified) "unverified" else "failed",
+            Redactor.text(end.reason), end.kind.name.lowercase())
         TaskState.Cancelled -> RunEvent.TaskEnded(now(), "cancelled", "已取消")
         else -> RunEvent.TaskEnded(now(), "error", "任务异常中断")
     }

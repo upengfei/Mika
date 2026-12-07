@@ -268,6 +268,8 @@ class TaskRun(
     private val _webOpen = Mirrored(false, env.webScreenOpen)
 
     val state: StateFlow<TaskState> = _state.flow
+    private val _explorationIssues = MutableStateFlow<List<RunEvent.ExplorationIssue>>(emptyList())
+    val explorationIssues: StateFlow<List<RunEvent.ExplorationIssue>> = _explorationIssues.asStateFlow()
     val runId: StateFlow<String?> = _runId.flow
     /** 本任务导出的文件;结束时随这一轮存进对话。 */
     val sharedFiles: StateFlow<List<SharedFile>> = _sharedFiles.flow
@@ -495,6 +497,14 @@ class TaskRun(
     private val liveEvents = object : RunSink {
         override fun event(e: RunEvent) {
             when {
+                e is RunEvent.ExplorationIssue -> _explorationIssues.value = _explorationIssues.value + e
+                e is RunEvent.TestStepReview && e.visual in setOf("issue", "review") ->
+                    _explorationIssues.value = _explorationIssues.value + RunEvent.ExplorationIssue(
+                        e.atMs, e.step, if (e.visual == "issue") com.wangzan101.mika.core.record.ExplorationIssueKind.VisualError
+                            else com.wangzan101.mika.core.record.ExplorationIssueKind.Visual,
+                        e.detail, screenshotId = e.screenshotId, beforeScreenshotId = e.beforeScreenshotId,
+                        captureNote = e.screenshotNote,
+                    )
                 e is RunEvent.Activity -> synchronized(service.taskState.shownLock) {
                     val n = synchronized(activityLog) { activityLog += e; activityLog.size }
                     _activities.value = logView(n)
@@ -1137,6 +1147,7 @@ class TaskRun(
                 } else null,
                 skills = catalog,
                 extensions = optimization,
+                testVision = vision,
                 memory = memory,
                 interaction = service.interaction(conversationId, channelPeer),
                 profileSnapshot = profileSnapshot,
