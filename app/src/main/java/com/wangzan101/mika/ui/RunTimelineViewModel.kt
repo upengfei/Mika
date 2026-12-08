@@ -209,6 +209,14 @@ class RunTimelineViewModel(
                 is RunEvent.TestStepReview -> at(e.step).let { row ->
                     rows[e.step] = row.copy(visualChecks = row.visualChecks + e)
                 }
+                is RunEvent.ExplorationIssue -> if (e.blocked && e.step !in rows) {
+                    val row = at(e.step)
+                    rows[e.step] = row.copy(
+                        said = e.actual,
+                        result = "${tr(R.string.result_error_prefix)}：${TestReportCopy.issueTitle(e.kind)}",
+                        screenshotId = e.screenshotId,
+                    )
+                }
                 is RunEvent.Activity -> {
                     val row = at(e.step)
                     val next = TimelineActivity(e.kind, toolLabel(e.label), e.target, e.effect, obsIds = e.obsIds, callId = e.callId)

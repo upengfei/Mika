@@ -627,16 +627,55 @@ class AgentLoop(
             if (exploration != null && visualScreen != null) {
                 val region = webVision?.decisionRegion(visualScreen)
                 val started = now()
+                var visualRetries = 0
                 val visualInput = waitOrSteer {
-                    val current = if (webVision?.needsRegisteredInputScreen == true) tools.interfaces.actionSnapshot() else exploration.read()
-                    val frame = current?.takeIf(exploration::readable)?.let { exploration.capture(it) }
-                    val review = when {
-                        frame == null -> ExplorationWebView.Review(ExplorationWebView.Decision.Blocked("未取得目标 WebView 的当前截图。"))
-                        webVision == null -> ExplorationWebView.Review(ExplorationWebView.Decision.Blocked("当前任务没有可用的视觉模型。"))
-                        else -> webVision.inputFromTree(requireNotNull(current)) ?: webVision.decide(
-                            tools.modelImage(frame, null), current, note)
+                    suspend fun inspect(retryOutput: Boolean, verificationOnly: Boolean): Triple<ScreenSnapshot?, ByteArray?, ExplorationWebView.Review> {
+                        val current = if (webVision != null) tools.interfaces.actionSnapshot()
+                            else exploration.read()
+                        val readable = current?.takeIf(exploration::readable)
+                        val local = readable?.takeUnless { verificationOnly }?.let {
+                            webVision?.emptyState(it) ?: webVision?.inputFromTree(it)
+                        }
+                        val bounds = readable?.let { webVision?.decisionRegion(it) }
+                        val frame = readable?.let { before ->
+                            exploration.capture(before) { after ->
+                                !before.changedDuringRead && !after.changedDuringRead &&
+                                    before.width == after.width && before.height == after.height &&
+                                    ExplorationWebView.focusedWindow(before) == ExplorationWebView.focusedWindow(after) &&
+                                    bounds == webVision?.decisionRegion(after)
+                            }
+                        }
+                        val requestStarted = now()
+                        val review = when {
+                            local != null -> local
+                            frame == null -> ExplorationWebView.Review(ExplorationWebView.Decision.Blocked("未取得目标 WebView 的当前截图。"))
+                            webVision == null -> ExplorationWebView.Review(ExplorationWebView.Decision.Blocked("当前任务没有可用的视觉模型。"))
+                            else -> {
+                                val crop = bounds?.takeUnless { verificationOnly }?.let { tools.modelImageInRegion(frame, it) }
+                                webVision.decide(crop ?: tools.modelImage(frame, null), requireNotNull(readable), note,
+                                    retryOutput, verificationOnly, croppedToWebView = crop != null, retriesSoFar = visualRetries)
+                            }
+                        }
+                        (review.decision as? ExplorationWebView.Decision.Blocked)?.requestFailure?.let { failure ->
+                            val phase = if (verificationOnly || webVision?.awaitingVerification == true) "操作后核查" else "操作前定位"
+                            val elapsed = (now() - requestStarted).coerceAtLeast(0)
+                            emit(RunEvent.State(now(), "exploration_vision_call_failed",
+                                "$phase · ${failure.category} · ${elapsed} 毫秒 · 第 ${visualRetries + 1} 次请求"))
+                        }
+                        return Triple(current, frame, review)
                     }
-                    Triple(current, frame, review)
+                    var result = inspect(retryOutput = false, verificationOnly = webVision?.mustVerifyLastAction == true)
+                    while (visualRetries < ExplorationWebView.MAX_RETRIES) {
+                        val blocked = result.third.decision as? ExplorationWebView.Decision.Blocked ?: break
+                        val retryWait = blocked.requestFailure?.retryDelayMs
+                        if (!blocked.retryableOutput && retryWait == null) break
+                        visualRetries++
+                        emit(RunEvent.State(now(), "exploration_vision_retry",
+                            "${blocked.reason}第 $visualRetries/${ExplorationWebView.MAX_RETRIES} 次重试，重新核实当前画面。"))
+                        if (retryWait != null) delay(retryWait)
+                        result = inspect(retryOutput = blocked.retryableOutput, verificationOnly = webVision?.awaitingVerification == true)
+                    }
+                    result
                 }
                 if (visualInput == null || appendSteers(history, inbox)) {
                     webVision?.reset()
@@ -654,6 +693,7 @@ class AgentLoop(
                 val checkStep = visualStep
                 val locationEvidence = (review.decision as? ExplorationWebView.Decision.Act)?.locationEvidence
                 val shot = if (review.previous != null || review.decision is ExplorationWebView.Decision.Verified ||
+                    review.decision is ExplorationWebView.Decision.EmptyState ||
                     locationEvidence != null
                 ) {
                     frame?.let { recorder.saveEvidenceFrame(it) }
@@ -667,14 +707,28 @@ class AgentLoop(
                     }
                 }
                 when (val decision = review.decision) {
-                    is ExplorationWebView.Decision.Blocked -> return visualFailure(decision.reason)
+                    is ExplorationWebView.Decision.Blocked -> return visualFailure(
+                        if (visualRetries > 0) "重试 $visualRetries 次后仍无法核实，${decision.reason}" else decision.reason,
+                    )
+                    is ExplorationWebView.Decision.EmptyState -> {
+                        emit(RunEvent.AssertionStep(now(), step, "webview-empty-$step", "核查页面空状态",
+                            "pass", decision.evidence, (now() - started).coerceAtLeast(0), shot, required = false))
+                        history += ctx.notice("exploration_vision",
+                            "${decision.evidence} 该区域没有可用数据。请按原任务判断是否需要返回上一页、查找其他入口或报告空状态。")
+                        webVision?.reset()
+                        webScreen = null
+                        visualHandoff = true
+                    }
                     is ExplorationWebView.Decision.Verified -> {
                         if (review.previous == null || region != null) {
                             emit(RunEvent.AssertionStep(now(), step, "webview-result-$step", "核查 WebView 页面",
                                 "pass", Redactor.text(decision.evidence), (now() - started).coerceAtLeast(0), shot, required = false))
                         }
+                        val continuation = if (webVision?.awaitingVerification == true)
+                            "上一步已核查，请从当前页面继续后续步骤，避免重复执行上一步。"
+                        else "请依据这些现场结果继续测试或总结。"
                         history += ctx.notice("exploration_vision",
-                            "最新 WebView 截图核查：${Redactor.text(decision.evidence)}。请依据这些现场结果继续测试或总结。")
+                            "最新 WebView 截图核查：${Redactor.text(decision.evidence)}。$continuation")
                         webVision?.reset()
                         webScreen = null
                         visualHandoff = true
@@ -688,7 +742,8 @@ class AgentLoop(
                                     "确认已打开搜索页", "pass", "已在同一被测应用的新窗口确认搜索框。",
                                     (now() - started).coerceAtLeast(0), shot, required = false))
                             }
-                            emit(RunEvent.AssertionStep(now(), step, "webview-locate-$step", "定位 WebView 输入框",
+                            val label = if (decision.verb == Verb.Tap) "定位当前窗口控件" else "定位 WebView 输入框"
+                            emit(RunEvent.AssertionStep(now(), step, "webview-locate-$step", label,
                                 "pass", Redactor.text(it), (now() - started).coerceAtLeast(0), shot, required = false))
                         }
                         visualCall = Part.ToolCall("webview-vision-$step", toolName, decision.args.toString())
@@ -970,6 +1025,7 @@ class AgentLoop(
                     user.confirm(Outcome.Confirm(request, request.app), step, running)
             }
             val origin = when {
+                visualAct?.args?.containsKey("ref") == true -> Origin.ExplorationSearch(step, locatedSearchEntry = false)
                 visualFrame != null -> Origin.ExplorationVision(step, visualFrame)
                 searchCall != null -> Origin.ExplorationSearch(step, locatedSearchEntry = appSearch?.tappingLocatedEntry == true)
                 else -> Origin.Model(step)
@@ -1039,6 +1095,11 @@ class AgentLoop(
                 (isError || !offScreen && verb !in setOf(Verb.AskUser, Verb.HandToUser, Verb.RequestConfirmation))
             ) {
                 val observedScreen = ran.seen ?: exploration.read()
+                val declaredTap = if (verb == Verb.Tap) {
+                    ((args["target"] ?: args["element"]) as? JsonPrimitive)?.contentOrNull
+                } else null
+                val tappedName = tapTarget?.name?.takeIf(String::isNotBlank) ?: declaredTap
+                val businessAction = listOfNotNull(tappedName, declaredTap).any(exploration::isBusinessAction)
                 val hasSearch = ran.searchBoxVisible || observedScreen?.elements.orEmpty().any { element ->
                     !element.secret && (element.searchField || (element.editable || element.clickable) &&
                         listOfNotNull(element.name, element.placeholder).any {
@@ -1057,7 +1118,7 @@ class AgentLoop(
                         continue
                     }
                     visionFrameRetries = 0
-                    webVision?.record(visualAct, exec.content)
+                    webVision?.record(visualAct, exec.content, verificationRequired = businessAction)
                     visualStep = step
                     webScreen = observedScreen ?: return TaskState.Failed("无法核实 WebView 操作后的页面。", FailKind.Environment)
                     val nativeSearch = if (lookupGoal && exploration.readable(observedScreen)) {
@@ -1087,6 +1148,11 @@ class AgentLoop(
                     exploration.readable(observedScreen) && ExplorationWebView.region(observedScreen) != null
                 ) {
                     webVision?.reset()
+                    if (businessAction && tappedName != null) {
+                        webVision?.record(ExplorationWebView.Decision.Act(Verb.Tap, args, "点击「$tappedName」"),
+                            exec.content, verificationRequired = true)
+                        visualStep = step
+                    }
                     webScreen = observedScreen
                     visualHandoff = false
                     appSearch?.cancel()
@@ -1130,10 +1196,19 @@ class AgentLoop(
                         ?: (exec.content["error"] as? JsonPrimitive)?.contentOrNull ?: "操作未成功"
                     exploration.issue(step, ExplorationIssueKind.Error, detail, screen = observedScreen)
                 }
+                var verifiedText: String? = null
                 val unverified = exploration.observe(step, observedScreen,
-                    action = tapTarget?.takeUnless { isError }?.name, before = beforeScreen, changed = exec.changed,
-                    frame = ran.picture?.takeIf { ran.seen == null || exec.place?.name == explorationTarget })
+                    action = tappedName.takeUnless { isError }, before = beforeScreen, changed = exec.changed,
+                    frame = ran.picture?.takeIf { ran.seen == null || exec.place?.name == explorationTarget },
+                    onExpectedPageVerified = { verifiedText = it })
                 if (unverified != null) return unverified
+                if (verifiedText != null && webScreen != null) {
+                    history += ctx.notice("exploration_vision",
+                        "控件树已核实上一步后出现「$verifiedText」。请从当前页面继续后续步骤。")
+                    webVision?.reset()
+                    webScreen = null
+                    visualHandoff = true
+                }
             }
             if (explorationTarget != null && verb == Verb.LaunchApp && isError) {
                 val error = (exec.content["error"] as? JsonPrimitive)?.contentOrNull

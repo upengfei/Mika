@@ -425,6 +425,16 @@ class ToolDispatcher internal constructor(
     /** 发给主模型的一张图,按 [ModelImage] 统一编码;[screenshotId] 是屏幕画面的回看编号。 */
     fun modelImage(img: ByteArray, screenshotId: Int?): Part.Image = ModelImage.part(img, imageOps, screenshotId)
 
+    internal fun modelImageInRegion(img: ByteArray, bounds: List<Int>): Part.Image? = imageOps?.let { ops ->
+        try {
+            modelImage(ops.crop(img, bounds.toIntArray()), null)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /**
      * 主模型能看图时此刻在用的那个地方的一帧画面和它的编号(可回看);受保护页面、付款页不给,还什么都没打开、拿不到时为 null。
      * 回放交还时用它。

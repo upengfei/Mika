@@ -300,7 +300,7 @@ internal class ExplorationAppSearch(private val packageName: String, val query: 
         private val APP_SEARCH_LABELS = setOf("搜索应用", "查找应用", "应用搜索", "search apps", "search applications")
         private val APP_LIST_LABELS = setOf("常用应用设置", "应用列表", "全部应用", "应用中心", "应用市场")
         private val SEARCH_INPUT_LABELS = APP_SEARCH_LABELS + setOf("搜索", "查找", "search")
-        private val REQUEST = Regex("""(?:找到|查找|搜索|定位)\s*(?:「([^」]+)」|『([^』]+)』|“([^”]+)”|([^，。；、！？,;!\n]+?))(?=\s*(?:并|然后|之后|再(?:打开|进入)|[，。；！？,;!\n]|$))""")
+        private val REQUEST = Regex("""(?:查找到|找到|查找|搜索|定位)\s*(?:「([^」]+)」|『([^』]+)』|“([^”]+)”|([^，。；、！？,;!\n]+?))(?=\s*(?:并|然后|之后|再(?:打开|进入)|[，。；！？,;!\n]|$))""")
         private val APP_NAME = Regex("""[\p{L}\p{N}][\p{L}\p{N} _·-]{0,39}""")
         private val APPLICATION_SECTIONS = setOf("应用", "apps", "applications")
         private val GENERIC = setOf("应用", "目标应用", "一个应用", "对应应用", "指定应用", "应用列表", "搜索框", "入口")
@@ -330,7 +330,8 @@ internal class ExplorationAppSearch(private val packageName: String, val query: 
                 val before = command.take(match.range.first)
                 if (Regex("""(?:不要|无需|不必|别)\s*$""").containsMatchIn(before)) return@mapNotNull null
                 match.groupValues.drop(1).firstOrNull(String::isNotBlank)?.trim()?.takeIf {
-                    APP_NAME.matches(it) && it !in GENERIC && (match.groupValues[4].isBlank() || it.endsWith("应用") || '-' in it)
+                    APP_NAME.matches(it) && it !in GENERIC &&
+                        (match.groupValues[4].isBlank() || it.endsWith("应用") || '-' in it || match.value.startsWith("查找到"))
                 }
             }.distinct().toList()
             return matches.singleOrNull()?.let { ExplorationAppSearch(packageName, it) }

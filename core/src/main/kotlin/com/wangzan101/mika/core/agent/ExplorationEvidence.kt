@@ -105,6 +105,7 @@ internal class ExplorationEvidence(
         before: ScreenSnapshot? = null,
         changed: Boolean? = null,
         frame: ByteArray? = null,
+        onExpectedPageVerified: (String) -> Unit = {},
     ): TaskState.Failed? {
         if (!readable(screen)) return null
         val current = requireNotNull(screen)
@@ -161,6 +162,9 @@ internal class ExplorationEvidence(
                     code = FailureCode.TestWindowUnverified.takeUnless { readable },
                 )
             }
+            if (before?.changedDuringRead == false && latest?.changedDuringRead == false &&
+                !TestLiteralEvidence.contains(expected, oldText)
+            ) onExpectedPageVerified(safe(expected))
         } else if (action != null && criticalAction.containsMatchIn(action) && error == null &&
             transientAlerts.none(::errorMessage) && popups.none { popup -> popup.text.any(::errorMessage) } &&
             (changed != true || actualText == oldText)
@@ -182,6 +186,8 @@ internal class ExplorationEvidence(
 
     fun isUnverifiedRepeat(action: UiElement?): Boolean =
         unresolvedAction != null && action?.name == unresolvedAction
+
+    fun isBusinessAction(action: String): Boolean = criticalAction.containsMatchIn(action)
 
     fun normalizeTapTarget(tool: String, args: JsonObject): JsonObject {
         val description = (args[DESCRIBED_ELEMENT] as? JsonPrimitive)?.contentOrNull?.trim()
@@ -272,15 +278,16 @@ internal class ExplorationEvidence(
         return id.takeIf { withContext(Dispatchers.IO) { sink.evidence(id, frame) } }
     }
 
-    suspend fun capture(screen: ScreenSnapshot): ByteArray? {
+    suspend fun capture(screen: ScreenSnapshot, sameGeometry: ((ScreenSnapshot) -> Boolean)? = null): ByteArray? {
         val frame = try {
             tools.interfaces.evidenceFrame()
         } catch (_: AppAccessDenied) {
             null
         } ?: return null
-        val after = read()
+        val after = read() ?: return null
         return frame.takeIf {
             readable(after) && texts(screen) == texts(after) &&
+                (sameGeometry == null || sameGeometry(after)) &&
                 popupList(screen).map { it.id to it.text } == popupList(after).map { it.id to it.text }
         }
     }
@@ -307,7 +314,7 @@ internal class ExplorationEvidence(
     private companion object {
         val expectation = Regex("""(?:点击|点按|点)[「『“"']?([^「」『』“”"'，。；、\n]{1,40}?)[」』”"']?(?:按钮)?后[，, ]*(?:应当|应该|应|必须)(?:进入|显示|出现|看到)[「『“"']?([^「」『』“”"'，。；、\n]{1,60})""")
         val backPermission = Regex("""(?:^|[。；;，,\n])\s*(?:明确)?(?:允许|可以)(?:使用)?(?:系统)?返回(?:键)?关闭弹窗""")
-        val criticalAction = Regex("登录|登陆|提交|保存|创建|支付|付款|下单|^(确认|确定)$|sign in|log in|submit|save|create|checkout", RegexOption.IGNORE_CASE)
+        val criticalAction = Regex("登录|登陆|提交|保存|创建|支付|付款|下单|^(确认|确定|同意|退回|撤回|驳回|批准|通过|拒绝|审批同意|审批通过)$|sign in|log in|submit|save|create|checkout", RegexOption.IGNORE_CASE)
         val exampleText = Regex("失败记录|失败次数|错误日志|错误说明|失败说明|失败示例|错误示例|error log", RegexOption.IGNORE_CASE)
         val definiteError = Regex("账号.{0,8}(锁定|冻结)|密码.{0,8}(错误|有误)|登录失败|提交失败|保存失败|创建失败|同步失败|操作失败|支付失败|网络异常|请求失败|系统错误|服务异常|服务器错误")
         val errorText = Regex(definiteError.pattern + """|\b(error|failed|failure)\b""", RegexOption.IGNORE_CASE)

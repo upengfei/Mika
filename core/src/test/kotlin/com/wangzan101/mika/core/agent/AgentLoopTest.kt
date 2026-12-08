@@ -955,6 +955,240 @@ class AgentLoopTest {
         assertFalse(trace.filterIsInstance<RunEvent.ToolResult>().any { it.tool in setOf("phone_list_elements", "phone_find_visually") })
     }
 
+    @Test fun explorationUsesTheUniqueWindowControlOutsideTheWebView() = runTest {
+        val screen = WebViewSearchScreen(nativeBack = true)
+        val trace = mutableListOf<RunEvent>()
+        val main = FakeModel(tools(call("phone_observe")), finish("已返回上一页"))
+        val visual = FakeModel(
+            finish("""{"action":"tap","target":"返回","x":36,"y":30,"evidence":"左上角是返回"}"""),
+            finish("""{"action":"verify","evidence":"已离开当前页面","previous":{"status":"matched","evidence":"已返回上一页"}}"""),
+        )
+        val end = webViewSearchLoop(screen, main, visual, trace).run("检查当前页面后返回")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("tap:@e12"), screen.actions)
+        assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any { it.description == "定位当前窗口控件" })
+    }
+
+    @Test fun explorationDoesNotSendATapWhenWindowControlsShareTheSameName() = runTest {
+        val screen = WebViewSearchScreen(nativeBack = true, duplicateNativeBack = true)
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(finish("""{"action":"tap","target":"返回","x":36,"y":30,"evidence":"存在两个返回控件"}"""))
+        val end = webViewSearchLoop(screen, FakeModel(tools(call("phone_observe"))), visual, trace).run("返回上一页")
+
+        assertTrue(end is TaskState.Failed && "多个同名" in end.reason)
+        assertTrue(screen.actions.isEmpty())
+    }
+
+    @Test fun explorationTransformsCoordinatesFromTheCroppedWebViewIntoTheDeviceScreen() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val main = FakeModel(tools(call("phone_observe")), finish("已打开详情"))
+        val visual = FakeModel(
+            finish("""{"action":"tap","target":"详情","x":500,"y":0,"evidence":"详情入口位于局部图顶部"}"""),
+            finish("""{"action":"verify","evidence":"已进入详情","previous":{"status":"matched","evidence":"详情页面已打开"}}"""),
+        )
+        val end = webViewSearchLoop(screen, main, visual, trace, cropImages = true).run("打开详情")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("tap:540,144"), screen.actions)
+        val firstRequest = visual.requests.first().flatMap { it.parts }
+        assertTrue(firstRequest.filterIsInstance<Part.Text>().any { "\"coordinateSpace\":\"webview_crop\"" in it.text })
+        assertTrue(firstRequest.filterIsInstance<Part.Image>().single().height < 200)
+    }
+
+    @Test fun explorationRecordsEmptyWebViewAndContinuesTheOriginalTask() = runTest {
+        val screen = WebViewSearchScreen(emptyPage = true)
+        val trace = mutableListOf<RunEvent>()
+        val main = FakeModel(tools(call("phone_observe")), tools(call("phone_back")), finish("收件箱暂无数据，已返回"))
+        val visual = FakeModel()
+        val end = webViewSearchLoop(screen, main, visual, trace).run("查看收件箱，没有数据时返回")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("back"), screen.actions)
+        assertTrue(visual.requests.isEmpty())
+        assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any {
+            it.description == "核查页面空状态" && it.screenshotId != null && !it.required
+        })
+    }
+
+    @Test fun explorationRetriesMalformedVisualDecisionWithoutRepeatingAnAction() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(
+            finish("顶部有一个搜索框，可以输入项目。"),
+            tools(call("report_visual_decision",
+                """{"action":"type","target":"搜索应用","text":"项目","x":500,"y":100,"inputLocated":true,"evidence":"顶部有搜索应用"}""")),
+            tools(call("report_visual_decision",
+                """{"action":"verify","evidence":"输入框显示项目","previous":{"status":"matched","evidence":"搜索词已显示"}}""")),
+        )
+        val main = FakeModel(tools(call("phone_observe")), finish("已搜索项目"))
+        val end = webViewSearchLoop(screen, main, visual, trace).run("在工作台查找到项目，并进行探索测试")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("type:540,240:项目"), screen.actions)
+        assertEquals(3, visual.requests.size)
+        assertTrue(visual.offeredTools.all { it == listOf("report_visual_decision") })
+        assertTrue(trace.filterIsInstance<RunEvent.State>().any { it.name == "exploration_vision_retry" })
+    }
+
+    @Test fun explorationRespectsTheVisualModelsDecisionThatTheTargetIsAmbiguous() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(tools(call("report_visual_decision",
+            """{"action":"blocked","evidence":"画面上有两个外观相同的搜索框，无法确认目标"}""")))
+        val end = webViewSearchLoop(screen, FakeModel(tools(call("phone_observe"))), visual, trace)
+            .run("在工作台查找到项目，并进行探索测试")
+
+        assertTrue(end is TaskState.Failed)
+        assertEquals(1, visual.requests.size)
+        assertTrue(screen.actions.isEmpty())
+        assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any {
+            it.blocked && "两个外观相同的搜索框" in it.actual && it.screenshotId != null
+        })
+    }
+
+    @Test fun explorationRetriesATransientVisionFailureBeforeDispatch() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(
+            ModelError.Network(),
+            ModelError.Server(503),
+            ModelError.BadResponse(),
+            finish("""{"action":"type","target":"搜索应用","text":"项目","x":500,"y":100,"inputLocated":true,"evidence":"顶部有搜索应用"}"""),
+            finish("""{"action":"verify","evidence":"输入框显示项目","previous":{"status":"matched","evidence":"搜索词已显示"}}"""),
+        )
+        val main = FakeModel(tools(call("phone_observe")), finish("已搜索项目"))
+        val end = webViewSearchLoop(screen, main, visual, trace).run("在工作台查找到项目，并进行探索测试")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(5, visual.requests.size)
+        assertEquals(listOf("type:540,240:项目"), screen.actions)
+        assertTrue(trace.filterIsInstance<RunEvent.State>().any {
+            it.name == "exploration_vision_call_failed" && "network" in it.detail.orEmpty()
+        })
+        assertEquals(3, trace.filterIsInstance<RunEvent.State>().count { it.name == "exploration_vision_retry" })
+    }
+
+    @Test fun explorationTimesOutAndRetriesVisionWhileWaitingForAResult() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val delegate = FakeModel(
+            finish("""{"action":"tap","target":"同意","x":500,"y":300,"evidence":"详情页有同意按钮"}"""),
+            finish("""{"action":"verify","evidence":"页面显示审批中","previous":{"status":"matched","evidence":"审批状态已更新"}}"""),
+        )
+        var visionRequests = 0
+        val vision = object : ChatModel by delegate {
+            override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply {
+                if (++visionRequests == 2) awaitCancellation()
+                return delegate.complete(system, messages, tools)
+            }
+        }
+        val main = FakeModel(tools(call("phone_observe")), finish("已核实审批状态"))
+        val end = webViewSearchLoop(screen, main, vision, trace).run("查看详情并点击同意")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(3, visionRequests)
+        assertEquals(listOf("tap:540,720"), screen.actions)
+        assertTrue(trace.filterIsInstance<RunEvent.State>().any {
+            it.name == "exploration_vision_call_failed" &&
+                "timeout" in it.detail.orEmpty() && "操作后核查" in it.detail.orEmpty()
+        })
+        assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any {
+            it.description == "核查 WebView 操作结果" && it.verdict == "pass" && it.screenshotId != null
+        })
+    }
+
+    @Test fun explorationRecoversAfterDispatchByVerifyingRatherThanRepeatingTheAction() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val approval = finish("""{"action":"tap","target":"同意","x":500,"y":300,"evidence":"详情页有同意按钮"}""")
+        val visual = FakeModel(approval, ModelError.Server(503), approval)
+        val end = webViewSearchLoop(screen, FakeModel(tools(call("phone_observe"))), visual, trace)
+            .run("查看详情并点击同意")
+
+        assertTrue(end is TaskState.Failed)
+        assertEquals(3, visual.requests.size)
+        assertTrue(visual.requests.last().flatMap { it.parts }.filterIsInstance<Part.Text>().any { "\"verifyOnly\":true" in it.text })
+        assertEquals(listOf("tap:540,720"), screen.actions)
+        assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any {
+            it.blocked && it.screenshotId != null && "已经发送" in it.actual
+        })
+    }
+
+    @Test fun explorationUsesExplicitPageTextToVerifyAnActionWithoutAnExtraVisionCall() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(finish("""{"action":"tap","target":"查看详情","x":500,"y":300,"evidence":"详情入口可见"}"""))
+        val main = FakeModel(tools(call("phone_observe")), finish("已核实审批状态"))
+        val end = webViewSearchLoop(screen, main, visual, trace).run("点击「查看详情」后应显示「审批中」")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(1, visual.requests.size)
+        assertEquals(listOf("tap:540,720"), screen.actions)
+        assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any {
+            it.description == "确认出现「审批中」" && it.verdict == "pass"
+        })
+    }
+
+    @Test fun explorationSurfacesAuthenticationFailureWithoutRetryingOrExposingProviderText() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(ModelError.Auth())
+        val end = webViewSearchLoop(screen, FakeModel(tools(call("phone_observe"))), visual, trace)
+            .run("在工作台查找到项目，并进行探索测试")
+
+        assertTrue(end is TaskState.Failed && "鉴权失败" in end.reason)
+        assertEquals(1, visual.requests.size)
+        assertTrue(screen.actions.isEmpty())
+        assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any { it.blocked && it.screenshotId != null })
+    }
+
+    @Test fun explorationKeepsVisualDecisionsWorkingWhenTheProviderRejectsToolCalling() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(
+            ModelError.ToolsUnsupported(),
+            finish("""{"action":"type","target":"搜索应用","text":"项目","x":500,"y":100,"inputLocated":true,"evidence":"顶部有搜索应用"}"""),
+            finish("""{"action":"verify","evidence":"输入框显示项目","previous":{"status":"matched","evidence":"搜索词已显示"}}"""),
+        )
+        val main = FakeModel(tools(call("phone_observe")), finish("已搜索项目"))
+        val end = webViewSearchLoop(screen, main, visual, trace).run("在工作台查找到项目，并进行探索测试")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("type:540,240:项目"), screen.actions)
+        assertEquals(listOf(listOf("report_visual_decision"), emptyList(), emptyList<String>()), visual.offeredTools)
+    }
+
+    @Test fun explorationUsesAConfirmedEditorWithoutAnExtraVisionDecision() = runTest {
+        val screen = WebViewSearchScreen(someVisibleControls = true, initialSearchField = true)
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(finish("""{"action":"verify","evidence":"输入框显示项目","previous":{"status":"matched","evidence":"搜索词已显示"}}"""))
+        val main = FakeModel(tools(call("phone_observe")), finish("已搜索项目"))
+        val end = webViewSearchLoop(screen, main, visual, trace).run("在工作台查找到项目，并进行探索测试")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("type:@e8:项目"), screen.actions)
+        assertEquals(1, visual.requests.size)
+        assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any { it.description == "定位 WebView 输入框" })
+    }
+
+    @Test fun explorationRecordsTheBlockedStepAfterThreeVisionRetries() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(finish("""{"status":"clear","detail":"顶部有搜索框。"}"""), repeatLast = true)
+        val end = webViewSearchLoop(screen, FakeModel(tools(call("phone_observe"))), visual, trace)
+            .run("在工作台查找到项目，并进行探索测试")
+
+        assertTrue(end is TaskState.Failed)
+        assertEquals(4, visual.requests.size)
+        assertTrue(screen.actions.isEmpty())
+        val issue = trace.filterIsInstance<RunEvent.ExplorationIssue>().single { it.blocked }
+        assertEquals(2, issue.step)
+        assertTrue(issue.screenshotId != null)
+        assertTrue("重试 3 次" in issue.actual)
+    }
+
     @Test fun explorationRecordsAScreenshotWhenVisualInputLocationCannotBeVerified() = runTest {
         val screen = WebViewSearchScreen()
         val trace = mutableListOf<RunEvent>()
@@ -1066,13 +1300,16 @@ class AgentLoopTest {
         assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any { it.blocked && it.screenshotId != null })
     }
 
-    private fun webViewSearchLoop(screen: ScreenPort, main: FakeModel, visual: FakeModel, trace: MutableList<RunEvent>): AgentLoop {
+    private fun webViewSearchLoop(
+        screen: ScreenPort, main: FakeModel, visual: ChatModel, trace: MutableList<RunEvent>, cropImages: Boolean = false,
+    ): AgentLoop {
         val reviewer = object : ChatModel by visual {
             override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
                 if ("webViewBounds" in system) visual.complete(system, messages, tools)
                 else finish("""{"status":"clear","detail":"截图可读"}""")
         }
-        return AgentLoop(main, toolDispatcher(screen), "BASE", testVision = reviewer, sink = object : RunSink {
+        val tools = toolDispatcher(screen, imageOps = JvmTestImageOps.takeIf { cropImages })
+        return AgentLoop(main, tools, "BASE", testVision = reviewer, sink = object : RunSink {
             override fun event(e: RunEvent) { trace += e }
             override fun evidence(mediaId: Int, png: ByteArray) = png.isNotEmpty()
         }, extensions = object : RunExtensions {
@@ -1086,12 +1323,17 @@ class AgentLoopTest {
         private val exposesSearchField: Boolean = true,
         private val nativeResults: Boolean = false,
         private val inputNotSent: Boolean = true,
+        private val initialSearchField: Boolean = false,
+        private val nativeBack: Boolean = false,
+        private val emptyPage: Boolean = false,
+        private val duplicateNativeBack: Boolean = false,
     ) : ScreenPort by FakeScreen() {
         val actions = mutableListOf<String>()
         private var stage = 0
         private var snapshots = 0
         private var searchWindow = false
         private var searchText = ""
+        private var detailVisible = false
 
         private fun view(id: String): ScreenSnapshot {
             if (searchWindow && stage < 2) {
@@ -1105,25 +1347,45 @@ class AgentLoopTest {
                     windows = listOf(UiWindowTree(2, "application", 0, null, "com.example.target", true, true, nodes)))
             }
             val tile = button("@e2", "销售合同", y = 400)
+            val back = button("@e12", "返回", y = 10).copy(bounds = listOf(10, 10, 60, 45))
+            val otherBack = button("@e14", "返回", y = 10).copy(bounds = listOf(910, 10, 960, 45))
+            val empty = label("@e13", "暂无数据", y = 650)
             val elements = buildList {
                 val title = when {
+                    detailVisible -> "审批中"
                     stage < 2 -> "常用应用设置"
                     nativeResults -> searchText
                     else -> "审批-新"
                 }
                 add(label("@e1", title, y = 20))
                 if (stage < 2 && someVisibleControls) add(tile)
+                if (stage == 0 && nativeBack) add(back)
+                if (stage == 0 && duplicateNativeBack) add(otherBack)
+                if (stage == 0 && emptyPage) add(empty)
+                if (stage == 0 && initialSearchField) {
+                    add(com.wangzan101.mika.core.testing.field("@e8", "搜索应用", y = 80).copy(hint = true))
+                }
             }
             val web = UiTreeNode("WebView", listOf(0, 60, 999, 950), children = buildList {
                 add(UiTreeNode("TextView", listOf(0, 0, 0, 0), text = "隐藏标签", clickable = true))
+                if (stage == 0 && emptyPage) add(UiTreeNode("TextView", empty.bounds, ref = empty.ref, text = empty.name))
                 if (someVisibleControls) {
                     add(UiTreeNode("View", tile.bounds, ref = tile.ref, text = tile.name, clickable = true))
                     add(UiTreeNode("EditText", listOf(131, 62, 955, 102), clickable = true,
                         enabled = stage != 0, text = if (stage == 1) "审批-新" else null))
                 }
             })
+            val nodes = buildList {
+                if (stage < 2) add(web)
+                if (stage == 0 && nativeBack) {
+                    add(UiTreeNode("Button", back.bounds, ref = back.ref, text = back.name, clickable = true))
+                }
+                if (stage == 0 && duplicateNativeBack) {
+                    add(UiTreeNode("Button", otherBack.bounds, ref = otherBack.ref, text = otherBack.name, clickable = true))
+                }
+            }
             val windows = listOf(UiWindowTree(1, "application", 0, null, "com.example.target",
-                active = true, focused = true, nodes = if (stage < 2) listOf(web) else emptyList()))
+                active = true, focused = true, nodes = nodes))
             return ScreenSnapshot(id, "com.example.target", elements, 1080, 2400, windows = windows)
         }
 
@@ -1132,7 +1394,11 @@ class AgentLoopTest {
         override suspend fun screenshotPng() = FRAME_A + stage.toByte() + if (searchWindow) 1.toByte() else 0.toByte()
         override suspend fun tapXY(x: Int, y: Int): ActionResult {
             actions += "tap:$x,$y"
-            if (opensSearchWindow && !searchWindow) searchWindow = true else stage++
+            if (opensSearchWindow && !searchWindow) searchWindow = true
+            else {
+                if (stage == 0) detailVisible = true
+                stage++
+            }
             return ActionResult.Ok(changed = true)
         }
         override suspend fun typeAt(x: Int, y: Int, text: String): ActionResult {
@@ -1158,9 +1424,18 @@ class AgentLoopTest {
         }
 
         override suspend fun tapRef(ref: String, snapshotId: String): ActionResult {
-            if (ref != "@e10" || stage != 1 || !nativeResults) return ActionResult.Failed("ref_expired")
+            if (!(ref == "@e10" && stage == 1 && nativeResults) && !(ref == "@e12" && stage == 0 && nativeBack)) {
+                return ActionResult.Failed("ref_expired")
+            }
             actions += "tap:$ref"
             stage++
+            return ActionResult.Ok(changed = true)
+        }
+
+        override suspend fun back(): ActionResult {
+            if (!emptyPage || stage != 0) return ActionResult.Failed("unexpected_back")
+            actions += "back"
+            stage = 2
             return ActionResult.Ok(changed = true)
         }
     }

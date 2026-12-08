@@ -3,6 +3,7 @@ package com.wangzan101.mika.ui
 import com.wangzan101.mika.i18n.ChineseTexts
 import com.wangzan101.mika.core.guard.GuardVerdict
 import com.wangzan101.mika.core.guard.Severity
+import com.wangzan101.mika.core.record.ExplorationIssueKind
 import com.wangzan101.mika.core.record.Redactor
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.record.RunHandle
@@ -38,6 +39,19 @@ class RunTimelineViewModelTest {
     }
 
     private fun ready(runId: String) = RunTimelineViewModel(store, runId).load() as TimelineUi.Ready
+
+    @Test fun blockedExplorationWithoutAToolCallShowsItsOwnStepAndScreenshot() {
+        val reason = "视觉模型输出无法解析"
+        val steps = RunTimelineViewModel.steps(listOf(
+            RunEvent.ExplorationIssue(clock, 6, ExplorationIssueKind.CannotVerify, reason, screenshotId = 9, blocked = true),
+        ))
+
+        val step = steps.single()
+        assertEquals(6, step.step)
+        assertEquals(reason, step.said)
+        assertEquals("出错：无法验证", step.result)
+        assertEquals(9, step.screenshotId)
+    }
 
     /** 任务还在跑、还没有结束事件时算「进行中」:页面据此每秒重读,跑完就停。 */
     @Test fun anUnfinishedRunOfALiveTaskReadsAsRunning() {
