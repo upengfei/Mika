@@ -29,7 +29,7 @@
     <string name="mp_home_awaiting" translatable="false">正在等待手机开始测试…</string>
     <string name="progress_waiting_target" translatable="false">等待目标应用出现 · %1$d 秒</string>
     <string name="progress_retrying_target" translatable="false">正在再次核查目标应用 · %1$d 秒</string>
-    <string name="task_test_target_timeout" translatable="false">两轮等待后仍无法确认目标应用。继续前请先查看应用当前页面。</string>
+    <string name="task_test_target_timeout" translatable="false">已等待并重试核查，但仍无法确认目标应用 %1$s 的窗口身份。为避免误测其他应用，测试已自动停止。</string>
     <string name="task_test_target_unverified" translatable="false">无法确认目标应用</string>
     <string name="mp_timeline_show_before_screen" translatable="false">查看操作前截图</string>
     <string name="mp_timeline_hide_before_screen" translatable="false">收起操作前截图</string>

@@ -45,7 +45,7 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
                 "If this app is required, stop and tell the user plainly that this app is disabled in Settings > Application access and can be allowed there; do not repeat this error or show its code."
         "app_access_test_scope" -> "操作超出指定测试 App，或当前页面无法归属到指定 App。"
         TEST_TARGET_ON_MAIN -> "被测应用已移到主屏，定时回归受阻。"
-        TEST_TARGET_TIMEOUT -> "等待目标测试 App 超时，已重新核查一次。"
+        TEST_TARGET_TIMEOUT -> "已等待并重新核查目标测试应用，但仍无法确认其窗口身份；测试已停止。"
         TEST_TAP_UNVERIFIED -> "点击已发送，后续结果未核实。请查看目标应用当前页面。"
         TEST_ACTION_UNVERIFIED -> "操作已发送，后续目标窗口未能核实。"
         "app_access_protected" ->
@@ -53,7 +53,7 @@ class AppAccessDenied(val code: String, val packageName: String?) : RuntimeExcep
         "app_access_unavailable" ->
             "Application access settings are unavailable, so permission cannot be checked. Do not use phone tools. Tell the user to repair or reset Application access in Settings."
         else ->
-            "Cannot verify which application is in front. This operation was not performed and no permission was changed. Observe the screen again to identify the app; if it stays uncertain, stop and ask the user."
+            "无法确认当前前台应用身份，已停止操作，未继续测试。"
     },
 ) {
     companion object {

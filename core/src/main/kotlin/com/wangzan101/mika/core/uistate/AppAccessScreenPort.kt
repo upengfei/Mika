@@ -118,15 +118,22 @@ class AppAccessScreenPort(
     }
 
     private suspend fun testPackages(windows: List<AppWindowOwner>, token: Long?): List<String?> {
+        if (windows.isEmpty()) return emptyList()
         val owners = windows.map { it.packageName }
         if (owners.any { !it.isNullOrBlank() && it != onlyPackage }) return owners
-        if (onlyPackage !in owners) return emptyList()
+        if (onlyPackage !in owners) {
+            // Some OEM accessibility roots omit package names entirely. When there is no
+            // conflicting owner, the tracked top task is the authoritative package proof.
+            if (owners.none { !it.isNullOrBlank() } && token != null && topTestTaskMatches() && windowToken?.invoke() == token) {
+                return listOf(onlyPackage)
+            }
+            return emptyList()
+        }
         val hasForegroundTarget = windows.any { it.foreground && it.packageName == onlyPackage }
         if (hasForegroundTarget && owners.none { it.isNullOrBlank() }) return owners
 
-        // A virtual display can have an unfocused top activity while the user is on the main screen.
-        // In that case, verify both the window owner and the tracked top task on the virtual display.
-        if (windows.any { it.foreground && it.packageName.isNullOrBlank() }) return emptyList()
+        // Honor and other OEMs can expose a focused application window with no root package name.
+        // Accept only the tracked top task for the exact package/user/display and the same window generation.
         if (!topTestTaskMatches() || windowToken?.invoke() != token) return emptyList()
         return owners.filterNot { it.isNullOrBlank() }
     }
@@ -154,7 +161,7 @@ class AppAccessScreenPort(
                 }
                 if (result != null) return result
             }
-            throw AppAccessDenied(AppAccessDenied.TEST_TARGET_TIMEOUT, null)
+            throw AppAccessDenied(AppAccessDenied.TEST_TARGET_TIMEOUT, onlyPackage)
         } finally {
             onTargetWait(null)
         }
@@ -170,7 +177,11 @@ class AppAccessScreenPort(
                 val windows = snap.windows.filter { it.type == "application" }.map { it.owner() }
                 val found = if (windows.isNotEmpty()) testPackages(windows, token)
                     else snap.accessPackages() ?: listOfNotNull(snap.packageName).ifEmpty { testPackages() }
-                snap.takeIf { testTargetPresent(found) && it.packageName == onlyPackage }
+                val ownerVerified = testTargetPresent(found)
+                val snapshotMatches = snap.packageName == onlyPackage ||
+                    (snap.packageName == null && snap.unreadableApp == onlyPackage &&
+                        token != null && topTestTaskMatches() && windowToken?.invoke() == token)
+                snap.takeIf { ownerVerified && snapshotMatches }
             }
         }
         val state = appAccess.current()

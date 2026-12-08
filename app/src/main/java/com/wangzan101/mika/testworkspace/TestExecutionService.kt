@@ -275,7 +275,9 @@ class TestRunRepository(
                     results.firstOrNull { it.step == event.step && it.screenshotId != null }?.screenshotId,
                 )
                 event is RunEvent.Replay && !event.matched -> Triple("回放第 ${event.step} 步", TestReportCopy.replayDetail(event), event.screenshotId)
-                event is RunEvent.Verifier && event.verdict != "pass" -> Triple("断言核查", verificationReason(event), verificationScreenshot(event))
+                // 没有断言不是失败:探索或试用跑完本来就可能不验收,别让报告把它当成失败证据。
+                event is RunEvent.Verifier && event.verdict in setOf("fail", "cannot_verify") ->
+                    Triple("断言核查", verificationReason(event), verificationScreenshot(event))
                 else -> null
             }
         }.let { if (issues.isEmpty()) it.takeLast(12) else it }

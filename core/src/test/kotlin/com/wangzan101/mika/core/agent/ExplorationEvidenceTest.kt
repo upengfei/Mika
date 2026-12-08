@@ -30,8 +30,10 @@ class ExplorationEvidenceTest {
             clickable = true, editable = false, scrollable = false)
         val normal = ScreenSnapshot("page", "com.x", listOf(action), 1000, 1000)
         var current = normal
+        var frame: ByteArray? = byteArrayOf(1)
         override suspend fun snapshot() = current
         override suspend fun peek() = current
+        override suspend fun screenshotPng() = frame
         override fun transientMessages() = messages
 
         fun popup(text: String, role: String = "dialog"): ScreenSnapshot {
@@ -104,5 +106,29 @@ class ExplorationEvidenceTest {
         assertNull(issue.screenshotId)
         assertTrue(issue.beforeScreenshotId in recorder.frames.keys)
         assertTrue(issue.captureNote.orEmpty().contains("系统保护"))
+    }
+
+    @Test fun ownerlessScreenCanProvideEvidenceOnlyWhenTheVerifiedTargetIsRecorded() = runTest {
+        val screen = Screen()
+        val recorder = Recorder()
+        val exploration = recorder.exploration(screen)
+        val ownerless = screen.normal.copy(packageName = null, unreadableApp = "com.x")
+        assertTrue(exploration.readable(ownerless))
+        assertTrue(!exploration.readable(ownerless.copy(unreadableApp = "com.other")))
+        assertTrue(!exploration.readable(ownerless.copy(unreadableApp = null)))
+    }
+
+    @Test fun captureBlockedWindowKeepsTextEvidenceAndSaysWhyNoScreenshot() = runTest {
+        val screen = Screen().apply {
+            current = normal.copy(captureError = "display_capture_unavailable")
+            frame = null
+        }
+        val recorder = Recorder()
+        val exploration = recorder.exploration(screen)
+        assertTrue(exploration.readable(screen.current))
+        exploration.issue(2, ExplorationIssueKind.CannotVerify, "点击「下一步」后无法确认业务结果", screen = screen.current)
+        val issue = recorder.events.single()
+        assertNull(issue.screenshotId)
+        assertTrue(issue.captureNote.orEmpty().contains("画面不可用"))
     }
 }

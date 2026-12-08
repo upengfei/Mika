@@ -334,11 +334,19 @@ class ActionExecutor(
         val reviewer = requireNotNull(testReviewer)
         val capture = exec.playback
         val ok = exec.content["ok"] == JsonPrimitive(true)
+        var missingReason = "未取得可确认归属的操作后截图"
         val reviewFrame = capture?.after ?: exec.frame ?: exec.image ?: if (ok) {
             withTimeoutOrNull(1_200L) {
                 try {
-                    tools.interfaces.peek()?.takeIf { it.hasWindow && !it.protected && it.captureError == null }
-                        ?.let { tools.interfaces.evidenceFrame() }
+                    val screen = tools.interfaces.peek()
+                    when {
+                        screen == null || !screen.hasWindow || screen.protected -> null
+                        screen.captureError != null -> {
+                            missingReason = "目标应用画面不可用，未取得截图"
+                            null
+                        }
+                        else -> tools.interfaces.evidenceFrame()
+                    }
                 } catch (_: AppAccessDenied) {
                     null
                 }
@@ -351,7 +359,7 @@ class ActionExecutor(
                 exec.changed == false -> "unchanged"
                 else -> "observed"
             },
-            capture?.before, reviewFrame,
+            capture?.before, reviewFrame, missingReason,
         )
         recordPlayback(call, origin, exec, reviewedShots.beforeId to reviewedShots.afterId)
         return reviewedShots

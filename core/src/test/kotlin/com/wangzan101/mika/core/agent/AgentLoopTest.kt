@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.agent
 
+import com.wangzan101.mika.core.access.AppAccessPolicy
 import com.wangzan101.mika.core.guard.DIAGNOSTIC_VERBS
 import com.wangzan101.mika.core.model.Author
 import com.wangzan101.mika.core.model.Capabilities
@@ -22,6 +23,7 @@ import com.wangzan101.mika.core.usage.UsagePurpose
 import com.wangzan101.mika.core.usage.UsageSource
 import com.wangzan101.mika.core.usage.metered
 import com.wangzan101.mika.core.uistate.ActionResult
+import com.wangzan101.mika.core.uistate.AppAccessScreenPort
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
@@ -1163,6 +1165,45 @@ class AgentLoopTest {
         }
     }
 
+    @Test fun explorationKeepsTestingATargetAppThatBlocksScreenshots() = runTest {
+        val inner = ScriptedScreen(listOf(
+            Screen("com.example.target", listOf(button("@e4", "工作台", y = 700))),
+            Screen("com.example.target", listOf(label("@e9", "项目列表"))),
+        ))
+        val screen = ScreenPortBlockingCapture(inner)
+        val trace = mutableListOf<RunEvent>()
+        val model = FakeModel(
+            tools(call("phone_observe")),
+            tools(call("phone_tap", """{"element":"工作台","ref":"@e4","snapshotId":"s1","reason":"打开工作台"}""")),
+            finish("已打开工作台"),
+        )
+        val end = explorationSearchLoop(screen, model, trace).run("在工作台查找到项目，并进行探索测试")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("tap @e4 s1"), inner.calls)
+        assertTrue(trace.filterIsInstance<RunEvent.State>().none { it.name == "mp_exploration_scope" })
+        assertTrue(trace.filterIsInstance<RunEvent.ToolResult>().any { it.tool == "phone_tap" })
+    }
+
+    @Test fun explorationStopsWithTheActualForegroundAppWhenItLeavesTheTarget() = runTest {
+        val inner = ScriptedScreen(listOf(Screen("com.other.app", listOf(button("@e4", "工作台", y = 700)))))
+        val guarded = AppAccessScreenPort(inner, AppAccessPolicy.ALLOW, onlyPackage = "com.example.target",
+            packages = { listOf("com.other.app") })
+        for (screen in listOf(inner, guarded)) {
+            val trace = mutableListOf<RunEvent>()
+            val model = FakeModel(
+                tools(call("phone_observe")),
+                tools(call("phone_tap", """{"element":"工作台","ref":"@e4","snapshotId":"s1","reason":"打开工作台"}""")),
+            )
+            val end = explorationSearchLoop(screen, model, trace).run("在工作台查找到项目，并进行探索测试")
+
+            assertTrue(end is TaskState.Failed)
+            assertTrue("实际前台包名要写进停止原因：" + (end as TaskState.Failed).reason, "com.other.app" in end.reason)
+            assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any { "com.other.app" in it.actual })
+            assertTrue(inner.calls.isEmpty())
+        }
+    }
+
     private fun explorationSearchLoop(
         screen: ScreenPort, model: FakeModel, trace: MutableList<RunEvent>, vision: FakeModel? = null,
     ) = AgentLoop(model, toolDispatcher(screen, vision = vision?.let { VisionService(it, JvmTestImageOps) }), "BASE",
@@ -1359,4 +1400,11 @@ class AgentLoopTest {
         assertTrue(m.requests.all { omitted(it) == 0 })
         m.requests.zipWithNext().forEach { (a, b) -> assertEquals(a, b.subList(0, a.size)) }
     }
+}
+
+/** 窗口、无障碍树都能读,只有画面被目标应用自己挡住(FLAG_SECURE),拿不到截图。 */
+private class ScreenPortBlockingCapture(private val inner: ScriptedScreen) : ScreenPort by inner {
+    override suspend fun snapshot() = inner.snapshot().copy(captureError = "display_capture_unavailable")
+    override suspend fun peek() = inner.peek().copy(captureError = "display_capture_unavailable")
+    override suspend fun screenshotPng(): ByteArray? = null
 }

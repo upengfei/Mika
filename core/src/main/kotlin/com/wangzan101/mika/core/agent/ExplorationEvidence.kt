@@ -57,7 +57,11 @@ internal class ExplorationEvidence(
     }
 
     fun readable(screen: ScreenSnapshot?): Boolean =
-        screen?.packageName == target && screen.hasWindow && !screen.protected && screen.captureError == null
+        screen != null && screen.hasWindow && !screen.protected &&
+            (screen.packageName == target || screen.packageName == null && screen.unreadableApp == target)
+
+    /** 画面不可用时，仍可读取已核实窗口的无障碍内容。 */
+    fun captureBlocked(screen: ScreenSnapshot?): Boolean = screen?.captureError != null
 
     fun remember(frame: ByteArray?) {
         if (frame != null) previousFrame = frame
@@ -257,6 +261,7 @@ internal class ExplorationEvidence(
             captured != null -> "现场截图保存失败"
             screen?.protected == true -> "目标窗口受系统保护，无法截图"
             !readable(screen) -> "目标窗口无法确认，未取得现场截图"
+            captureBlocked(screen) -> "目标应用画面不可用，未取得现场截图"
             else -> "现场已变化或系统未提供截图"
         }
         sink.event(RunEvent.ExplorationIssue(now(), step, kind, safe(actual), expected?.let(::safe), screenshot, before, note, blocked))

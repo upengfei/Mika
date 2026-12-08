@@ -867,15 +867,24 @@ class AgentLoop(
                     put("message", Feedback["parallel_call_skipped"])
                 }.toString(), isError = true)
             }
-            val beforeScreen = exploration?.takeIf {
+            var scopeDenial: AppAccessDenied? = null
+            val beforeScreen = if (exploration != null &&
                 verb !in setOf(Verb.LaunchApp, Verb.EndNotDone, Verb.AskUser, Verb.Wait, Verb.HandToUser, Verb.RequestConfirmation)
-            }?.read()
+            ) {
+                try {
+                    tools.interfaces.peek()
+                } catch (e: AppAccessDenied) {
+                    scopeDenial = e
+                    null
+                }
+            } else null
 
             if (explorationTarget != null && !canExplore(first, explorationTarget, beforeScreen)) {
-                emit(RunEvent.State(now(), "mp_exploration_scope", "操作被测试范围拦截"))
-                exploration?.issue(step, ExplorationIssueKind.CannotVerify, "当前窗口不可核实或操作超出测试范围",
+                val problem = scopeProblem(first, explorationTarget, beforeScreen, scopeDenial)
+                emit(RunEvent.State(now(), "mp_exploration_scope", problem))
+                exploration?.issue(step, ExplorationIssueKind.CannotVerify, problem,
                     expected = "在指定目标应用内操作", screen = beforeScreen, blocked = true)
-                return TaskState.Failed("探索已停止：操作超出指定测试 App 或当前页面不可核验。", FailKind.Guard)
+                return TaskState.Failed("探索已停止：$problem。", FailKind.Guard)
             }
             val tapTarget = if (exploration != null && verb == Verb.Tap) exploration.tapTarget(first.name, args, beforeScreen) else null
             if (exploration?.isUnverifiedRepeat(tapTarget) == true) {
@@ -1433,7 +1442,42 @@ class AgentLoop(
             return (args["package"] as? JsonPrimitive)?.contentOrNull == target && args["user"] == null
         }
         if (verb in setOf(Verb.EndNotDone, Verb.AskUser, Verb.Wait, Verb.HandToUser, Verb.RequestConfirmation)) return true
-        return snapshot != null && !snapshot.protected && snapshot.hasWindow && snapshot.captureError == null && snapshot.packageName == target
+        // 截图与窗口归属独立核查。窗口已核实后，可以继续使用可读的无障碍内容。
+        return snapshot != null && !snapshot.protected && snapshot.hasWindow &&
+            (snapshot.packageName == target || snapshot.packageName == null && snapshot.unreadableApp == target)
+    }
+
+    /** 这一步为什么不在探索范围内:说清是哪个窗口、哪件事挡住了,报告里不留下含糊的「超出测试范围」。 */
+    private fun scopeProblem(
+        call: Part.ToolCall,
+        target: String,
+        snapshot: ScreenSnapshot?,
+        denial: AppAccessDenied?,
+    ): String {
+        if (tools.verb(call.name) == Verb.LaunchApp) {
+            val args = parseArgs(call.argsJson)
+            val asked = (args["package"] as? JsonPrimitive)?.contentOrNull
+            return when {
+                asked == null -> "打开应用时没有给出包名，不能确认打开的是被测应用 $target"
+                asked != target -> "只能打开被测应用 $target，这一步要打开 $asked"
+                else -> "打开应用时指定了别的用户，探索只在默认用户里进行"
+            }
+        }
+        val foreground = snapshot?.packageName ?: denial?.takeIf { it.code == "app_access_test_scope" }?.packageName
+        return when {
+            foreground != null && foreground != target ->
+                "当前前台是 $foreground，不是被测应用 $target"
+            denial?.code == AppAccessDenied.TEST_TARGET_TIMEOUT ->
+                "等待并重新核查后，仍无法确认当前窗口属于被测应用 $target"
+            denial?.code == "app_access_protected" || snapshot?.protected == true -> "当前窗口受系统保护，读不到内容"
+            denial?.code == "app_blocked" -> "被测应用 $target 已在应用访问设置中禁用"
+            denial?.code == "app_access_unavailable" -> "无法读取应用访问设置，无法核查被测应用 $target"
+            snapshot == null -> "读不到当前窗口，无法确认还停在被测应用 $target"
+            !snapshot.hasWindow -> "被测应用 $target 还没有可读窗口"
+            snapshot.packageName == null && snapshot.unreadableApp != target ->
+                "无法确认当前窗口属于被测应用 $target"
+            else -> "这一步不在探索允许的操作范围内"
+        }
     }
 
     private suspend fun finalTurn(

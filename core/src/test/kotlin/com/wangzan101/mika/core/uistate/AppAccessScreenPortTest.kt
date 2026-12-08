@@ -221,7 +221,30 @@ class AppAccessScreenPortTest {
         denied("app_access_test_scope") { screen.checkAppAccessNow() }
     }
 
-    @Test fun onlyAnInactiveUnownedWindowCanBeIgnored() = runTest {
+    @Test fun ownerlessOemWindowIsAcceptedOnlyWithStableExactTopTaskProof() = runTest {
+        var token = 4L
+        var topMatches = true
+        var changesDuringCheck = false
+        val ownerless = UiWindowTree(1, "application", 0, null, null, true, true, emptyList())
+        val inner = object : ScreenPort by FakeScreen() {
+            override suspend fun peek() = ScreenSnapshot(
+                snapshotId = "oem-window", packageName = null, elements = emptyList(), width = 100, height = 100,
+                unreadableApp = "target", windows = listOf(ownerless),
+            )
+        }
+        val screen = AppAccessScreenPort(inner, AppAccessPolicy.ALLOW, onlyPackage = "target",
+            packages = { error("use the typed window probe") }, testWindows = { listOf(ownerless.owner()) },
+            windowToken = { token }, topTestTaskMatches = { if (changesDuringCheck) token++; topMatches })
+
+        assertNull(screen.peek().packageName)
+        topMatches = false
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+        topMatches = true
+        changesDuringCheck = true
+        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+    }
+
+    @Test fun unownedCompanionWindowRequiresStableTopTaskProof() = runTest {
         var target = AppWindowOwner("target", foreground = true)
         var windowsAvailable = true
         var companionWindow = AppWindowOwner(null, foreground = true)
@@ -237,7 +260,9 @@ class AppAccessScreenPortTest {
                 topMatches
             })
 
-        denied("app_access_test_scope") { screen.checkAppAccessNow() }
+        // A focused OEM companion window with no package owner is allowed only because the exact
+        // target task is independently confirmed on this unchanged virtual-screen generation.
+        screen.checkAppAccessNow()
         companionWindow = AppWindowOwner(null, foreground = false)
         topMatches = false
         denied("app_access_test_scope") { screen.checkAppAccessNow() }
@@ -252,6 +277,7 @@ class AppAccessScreenPortTest {
         topMatches = false
         denied("app_access_test_scope") { screen.checkAppAccessNow() }
         windowsAvailable = false
+        topMatches = true
         denied("app_access_test_scope") { screen.checkAppAccessNow() }
     }
 

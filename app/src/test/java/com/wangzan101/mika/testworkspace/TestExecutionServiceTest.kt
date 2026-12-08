@@ -354,4 +354,16 @@ class TestExecutionServiceTest {
         assertEquals("fail", testRunResult(summary.copy(verdict = "fail", judged = "done")))
         assertEquals("cannot_verify", testRunResult(summary.copy(verdict = "cannot_verify", judged = "done")))
     }
+
+    @Test fun explorationWithoutAssertionsDoesNotReportAnAssertionFailure() {
+        val store = com.wangzan101.mika.record.RunStore(tmp.root.resolve("files"), { null }, 30, { 1_760_000_000_000L }, { it })
+        val handle = store.open("探索工作台\nTest case id: explore\nTest run mode: Exploration")
+        handle.event(com.wangzan101.mika.core.record.RunEvent.TaskEnded(2, "succeeded", "已探索 6 步"))
+        handle.event(com.wangzan101.mika.core.record.RunEvent.Verifier(3, "no_assertions", "{}"))
+        handle.event(com.wangzan101.mika.core.record.RunEvent.OutcomeJudged(4, "done", "模型认为完成"))
+        handle.close()
+
+        val reports = TestRunRepository(store, tmp.root.resolve("archive"))
+        assertTrue(reports.failureEvidence(handle.runId).isEmpty())
+    }
 }

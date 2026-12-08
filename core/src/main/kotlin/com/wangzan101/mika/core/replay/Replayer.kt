@@ -210,7 +210,8 @@ class Replayer(
             withTimeoutOrNull(15_000L) {
                 while (true) {
                     val screen = tools.interfaces.peek()
-                    if (screen?.packageName == target && screen.hasWindow && !screen.protected && screen.captureError == null) {
+                    // 文字断言使用无障碍文本，截图不可用时也可以核查。
+                    if (screen?.packageName == target && screen.hasWindow && !screen.protected) {
                         val texts = screen.elements.filter { !it.editable && !it.secret }.map { it.name }
                         if (texts.any(String::isNotBlank)) {
                             if (TestLiteralEvidence.contains(requireNotNull(assertion.expectedText), texts)) {
@@ -258,7 +259,7 @@ class Replayer(
                 while (checks.any { it.result == null }) {
                     val screen = tools.interfaces.peek()
                     val readable = screen?.packageName == target && screen.hasWindow && !screen.protected &&
-                        screen.captureError == null && (screen.web != null || screen.windows.any { it.nodes.isNotEmpty() })
+                        (screen.web != null || screen.windows.any { it.nodes.isNotEmpty() })
                     val popups = if (readable) TestPopupEvidence.read(requireNotNull(screen)) else emptyList()
                     for (check in checks.filter { it.result == null }) {
                         check.readable = readable

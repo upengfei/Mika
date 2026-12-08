@@ -530,7 +530,8 @@ class TaskService : Service() {
                     "app_access_protected" -> tr(R.string.task_app_protected)
                     "app_access_test_scope" -> e.packageName?.let { tr(R.string.task_test_target_changed, it) }
                         ?: tr(R.string.task_app_unverified)
-                    com.wangzan101.mika.core.access.AppAccessDenied.TEST_TARGET_TIMEOUT -> tr(R.string.task_test_target_timeout)
+                    com.wangzan101.mika.core.access.AppAccessDenied.TEST_TARGET_TIMEOUT -> tr(
+                        R.string.task_test_target_timeout, e.packageName ?: tr(R.string.task_app_this_app))
                     else -> tr(R.string.task_app_unverified)
                 }
                 TaskState.Failed(reason, FailKind.Environment)
