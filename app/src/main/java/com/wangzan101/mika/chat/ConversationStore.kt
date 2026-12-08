@@ -21,9 +21,11 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import java.util.UUID
 
 /** 每个对话一个小 JSON 文件,放在 App 私有目录;重启后仍在。 */
@@ -148,7 +150,8 @@ class ConversationStore(
 
     /**
      * 删掉过的对话。删之后才到的「补写」(后台起好的标题、任务收尾后补的结局和交代)不再把它写回来;
-     * 再往里存进一轮([append])就是重新开始用这个编号,从这里拿掉。只记在进程里。
+     * 再往里存进一轮([append])就是重新开始用这个编号,从这里拿掉。只记在进程里;
+     * 任务运行带代次的写回还要过 [append] 的 runEpoch 一关,过期的不算重新开始。
      */
     private val deleted = mutableSetOf<String>()
     // 只在本进程、这把锁内使用，防止筛选后发生写入的对话被旧快照归档。
@@ -161,12 +164,49 @@ class ConversationStore(
     }
 
     /**
+     * 这个对话的持久代次:每删一次加一,进程重启后照样读得到。
+     * 任务创建/入队时记下当时的代次并随运行账本存下,收尾和恢复写回时带上(见 [append] 的 runEpoch);
+     * 对不上就是那之后对话被删过,这次写回作废。从没删过(没有代次文件)为 0。
+     */
+    @Synchronized
+    fun epoch(conversationId: String): Long = readEpoch(conversationId)
+
+    private fun epochFile(id: String) = File(dir, "${safe(id)}.epoch")
+
+    private fun readEpoch(conversationId: String): Long =
+        runCatching { epochFile(conversationId).takeIf { it.isFile }?.readText()?.trim()?.toLongOrNull() }.getOrNull() ?: 0L
+
+    /** 把代次落盘;落不了盘返回 false,调用方就不能接着删历史。代次文件不随对话历史一起删。 */
+    private fun writeEpoch(conversationId: String, value: Long): Boolean {
+        dir.mkdirs()
+        return runCatching {
+            val target = epochFile(conversationId)
+            val temp = File(dir, target.name + ".tmp")
+            try {
+                FileOutputStream(temp).use { stream ->
+                    stream.write(value.toString().toByteArray(Charsets.UTF_8))
+                    stream.fd.sync()
+                }
+                Files.move(temp.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                temp.delete()
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    /**
      * 删掉一个对话存下的一切:对话文件、标题、置顶、网页来源、分支来源,以及写到一半的临时文件和挪到一边的损坏文件。
+     * 删之前先把代次持久加一(和写入同一把锁):旧任务随后收尾或恢复补写的那一轮,因代次过期被丢弃,不会把对话写回来。
+     * 代次写不进去就不删;代次文件本身不在删除范围里,删完仍然留着。
      * 删了什么都发一次 [changes] 和 [deletions]。
      * 对话的工作区、定时任务、在跑的任务不归这里管,见 [ConversationDeleter]。
      */
     @Synchronized
     fun delete(conversationId: String) {
+        if (!writeEpoch(conversationId, readEpoch(conversationId) + 1)) {
+            throw IOException("Cannot persist conversation epoch")
+        }
         bumpArchiveVersion(conversationId)
         val main = file(conversationId).name
         val metadata = setOf(titleFile(conversationId).name, pinFile(conversationId).name,
@@ -484,8 +524,14 @@ class ConversationStore(
      * 往对话里存进一轮。有新的一轮就是又有动静了,归档的对话自动取消归档(和主流聊天软件一致);
      * 只改已有那一轮的 [updateTurn] 不算。
      */
+    /**
+     * [runEpoch] 非空时是任务运行的写回:带着运行创建/入队时记下的对话代次,在这里(同一把锁内)和当前代次核对。
+     * 对不上说明对话在运行中途被删过,静默丢弃这一轮,不解除墓碑,也不把对话文件重新写出来。
+     * 删掉之后新触发的计划取到的是新代次,照旧写入;[runEpoch] 为空的是对话页、提醒等写入,不受影响。
+     */
     @Synchronized
-    fun append(conversationId: String, turn: Turn, files: List<SharedFile> = emptyList()) {
+    fun append(conversationId: String, turn: Turn, files: List<SharedFile> = emptyList(), runEpoch: Long? = null) {
+        if (runEpoch != null && runEpoch != readEpoch(conversationId)) return
         bumpArchiveVersion(conversationId)
         deleted -= safe(conversationId)
         // 先解除归档再写:write 发出的 changes 里读到的就是取消归档后的状态

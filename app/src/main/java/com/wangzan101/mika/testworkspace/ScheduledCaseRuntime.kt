@@ -70,14 +70,14 @@ internal object ScheduledCaseRuntime {
             end == TaskState.Cancelled -> "cancelled"
             else -> "failed"
         }
-        val passed = outcome == "succeeded" && summary?.let(::testRunResult) in setOf("pass", "done", "succeeded")
+        val passed = outcome == "succeeded" && summary?.let(::testRunResult) in setOf("pass", "done", "succeeded", "no_assertions")
         if (summary == null) {
             val id = recordWithoutActions(context, attempt.title, attempt.binding, key,
                 if (outcome == "succeeded") "cannot_verify" else outcome,
                 if (outcome == "succeeded") tr(R.string.mp_plan_no_evidence) else reason)
             return Result(id, false)
         }
-        if (summary.endedAtMs == null || (summary.outcome == "succeeded" && outcome != "succeeded" &&
+        if ((blocked && summary.outcome != "blocked") || summary.endedAtMs == null || (summary.outcome == "succeeded" && outcome != "succeeded" &&
                 summary.verdict !in setOf("fail", "cannot_verify"))) {
             runs.append(summary.id, RunEvent.TaskEnded(System.currentTimeMillis(), outcome, reason))
             runs.copyTo(summary.id, File(context.filesDir, "test-reports/${summary.id}"))
@@ -89,7 +89,7 @@ internal object ScheduledCaseRuntime {
         val store = RunStore(context)
         val archive = File(context.filesDir, "test-reports")
         val finished = runId?.let { TestRunRepository(store, archive).finishedRun(it) }?.takeIf { matchesGoal(it.goal, key) }
-        if (finished != null) return Result(finished.id, testRunResult(finished) in setOf("pass", "done", "succeeded"))
+        if (finished != null) return Result(finished.id, testRunResult(finished) in setOf("pass", "done", "succeeded", "no_assertions"))
         val partial = runId?.let(store::summary)?.takeIf { matchesGoal(it.goal, key) }
         if (partial != null) {
             store.append(partial.id, RunEvent.TaskEnded(System.currentTimeMillis(), "unverified", reason))

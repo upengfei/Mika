@@ -6,6 +6,7 @@ import com.wangzan101.mika.core.automation.TestModelPolicy
 import com.wangzan101.mika.core.automation.TestStepSpec
 import com.wangzan101.mika.core.automation.TestTaskContract
 import com.wangzan101.mika.core.record.RunEvent
+import com.wangzan101.mika.core.record.ExplorationIssueKind
 import com.wangzan101.mika.record.RunStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertArrayEquals
@@ -97,6 +98,44 @@ class TestExecutionServiceTest {
         assertTrue(reports.failureEvidence(handle.runId).single().detail.contains("目标应用未出现在测试虚拟屏"))
         assertFalse(html.contains("app_not_in_front"))
         assertFalse(html.contains("Test run mode"))
+    }
+
+    @Test fun completedExplorationKeepsAnErrorPopupAndItsScreenshotInTheReport() {
+        val store = RunStore(tmp.root.resolve("files"), { null }, 30, { 1_760_000_000_000L }, { it })
+        val handle = store.open("探索保存\nTest case id: save\nTest run mode: Exploration")
+        val screenshot = byteArrayOf(1, 2, 3)
+        assertTrue(handle.evidence(9, screenshot))
+        handle.event(RunEvent.ExplorationIssue(2, 1, ExplorationIssueKind.Error, "保存失败", screenshotId = 9))
+        (10..18).forEach { id -> handle.media(id, byteArrayOf(4)) }
+        handle.event(RunEvent.TaskEnded(3, "succeeded", "已继续探索"))
+        handle.close()
+
+        val reports = TestRunRepository(store, tmp.root.resolve("archive"))
+        val evidence = reports.failureEvidence(handle.runId).single()
+        assertTrue(evidence.detail.contains("保存失败"))
+        assertArrayEquals(screenshot, evidence.screenshot)
+        val html = reports.exportHtml(handle.runId, tmp.root.resolve("report.html")).readText()
+        assertTrue(html.contains("探索错误"))
+        assertTrue(html.contains("screens/0009.jpg"))
+    }
+
+    @Test fun reportIncludesNormalStepAndVisualWarningScreenshots() {
+        val store = RunStore(tmp.root.resolve("files"), { null }, 30, { 1_760_000_000_000L }, { it })
+        val run = store.open("检查表单\nTest case id: form\nTest run mode: Exploration")
+        assertTrue(run.evidence(1, byteArrayOf(1)))
+        assertTrue(run.evidence(2, byteArrayOf(2)))
+        run.event(RunEvent.TestStepReview(1, 1, "open", "打开应用", "observed", "clear", "表单正常显示", 1))
+        run.event(RunEvent.TestStepReview(2, 2, "save", "点击保存", "unchanged", "issue", "提示遮挡输入框", 2, 1))
+        run.close()
+
+        val reports = TestRunRepository(store, tmp.root.resolve("archive"))
+        val html = reports.exportHtml(run.runId, tmp.root.resolve("visual.html")).readText()
+        assertTrue(html.contains("画面未发现明显异常"))
+        assertTrue(html.contains("画面异常"))
+        assertTrue(html.contains("screens/0001.jpg"))
+        assertTrue(html.contains("screens/0002.jpg"))
+        assertTrue(html.contains("操作前截图"))
+        assertArrayEquals(byteArrayOf(2), reports.failureEvidence(run.runId).single().screenshot)
     }
 
     @Test fun exportedReportRefreshesBackgroundUsageAfterInitialArchive() = kotlinx.coroutines.runBlocking {
@@ -310,6 +349,8 @@ class TestExecutionServiceTest {
         val summary = com.wangzan101.mika.core.record.RunSummary("id", "goal", startedAtMs = 1, outcome = "succeeded", judged = "partial", verdict = "pass")
         assertEquals("partial", testRunResult(summary))
         assertEquals("failed", testRunResult(summary.copy(outcome = "failed", judged = "done")))
+        assertEquals("no_assertions", testRunResult(summary.copy(outcome = "succeeded", verdict = "no_assertions")))
+        assertEquals("failed", testRunResult(summary.copy(outcome = "failed", verdict = "no_assertions", judged = null)))
         assertEquals("fail", testRunResult(summary.copy(verdict = "fail", judged = "done")))
         assertEquals("cannot_verify", testRunResult(summary.copy(verdict = "cannot_verify", judged = "done")))
     }

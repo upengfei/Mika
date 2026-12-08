@@ -13,6 +13,11 @@ import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
 import com.wangzan101.mika.core.uistate.Verification
+import com.wangzan101.mika.core.uistate.UiTreeNode
+import com.wangzan101.mika.core.uistate.UiWindowTree
+import com.wangzan101.mika.core.automation.TestAssertionKind
+import com.wangzan101.mika.core.automation.TestAssertionSpec
+import com.wangzan101.mika.core.automation.TestPopupExpectation
 import com.wangzan101.mika.core.tool.FakeScreen
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import kotlinx.coroutines.test.runTest
@@ -37,10 +42,11 @@ internal class PagedScreen(pages: Map<String, List<UiElement>>, start: String = 
     val log = mutableListOf<String>()
     var failReads = false
     var protectedPage: String? = null
+    val windows = mutableMapOf<String, List<UiWindowTree>>()
     private var n = 0
-    private fun snap() = ScreenSnapshot("s${++n}", pkg, pages[page].orEmpty(), 1000, 1000, protected = page == protectedPage)
+    private fun snap() = ScreenSnapshot("s${++n}", pkg, pages[page].orEmpty(), 1000, 1000, protected = page == protectedPage, windows = windows[page].orEmpty())
     override suspend fun snapshot(): ScreenSnapshot { log += "read"; if (failReads) error("unreadable"); return snap() }
-    override suspend fun peek() = ScreenSnapshot("peek", pkg, pages[page].orEmpty(), 1000, 1000)
+    override suspend fun peek() = ScreenSnapshot("peek", pkg, pages[page].orEmpty(), 1000, 1000, windows = windows[page].orEmpty())
     override suspend fun openApp(packageName: String, cold: Boolean): ActionResult { pkg = packageName; page = "home"; return ActionResult.Ok() }
     override suspend fun tapRef(ref: String, snapshotId: String): ActionResult {
         val e = pages[page].orEmpty().first { it.ref == ref }
@@ -104,6 +110,82 @@ class ReplayerTest {
         val targets = sink.all.filterIsInstance<RunEvent.ActionTarget>()
         assertEquals(3, targets.size)
         assertTrue(targets.all { t -> sink.all.filterIsInstance<RunEvent.ToolResult>().any { it.callId == t.callId && it.source == "replay" } })
+    }
+
+    @Test fun orderedAssertionRunsBetweenActionsAndStopsOnAMismatch() = runTest {
+        val steps = Notes.steps.toMutableList()
+        steps[1] = steps[1].copy(after = Anchors("com.notes", emptyList()))
+        for (expected in listOf("新笔记", "没有出现的工作台")) {
+            val screen = Notes.screen()
+            val events = Events()
+            val assertion = com.wangzan101.mika.core.automation.TestAssertionSpec(
+                "page", com.wangzan101.mika.core.automation.TestAssertionKind.HARD,
+                expected, expectedText = expected, afterStepId = "new",
+            )
+            val choice = RouteChoice(Notes.route(steps), listOf("下一步"),
+                explicitSteps = true, checkpoints = mapOf(1 to listOf(assertion)))
+            val outcome = replayer(screen, events).run(choice)
+            val check = events.all.filterIsInstance<RunEvent.AssertionStep>().single()
+            val action = events.all.filterIsInstance<RunEvent.Replay>().single { it.step == 2 }
+            assertTrue(action.matched)
+            assertEquals(listOf("新建"), screen.taps)
+            assertTrue(events.all.indexOf(action) < events.all.indexOf(check))
+            if (expected == "新笔记") {
+                assertEquals("pass", check.verdict)
+                assertEquals(ReplayOutcome.Completed(3), outcome)
+                assertEquals(listOf("下一步"), screen.typed)
+            } else {
+                assertEquals("fail", check.verdict)
+                assertEquals("fail", (outcome as ReplayOutcome.Diverged).error)
+                assertTrue(screen.typed.isEmpty())
+            }
+        }
+    }
+
+    @Test fun popupRulesUseForegroundDialogEvidenceAndReportForbiddenPopups() = runTest {
+        val bounds = listOf(50, 50, 950, 950)
+        val page = UiWindowTree(1, "application", 0, null, "com.notes", true, true,
+            listOf(UiTreeNode("TextView", bounds, text = "密码错误")))
+        val popup = UiWindowTree(2, "application", 1, "登录结果", "com.notes", true, true,
+            listOf(UiTreeNode("Dialog", bounds, text = "密码错误", children = listOf(
+                UiTreeNode("Button", bounds, text = "确定", clickable = true),
+            ))))
+        val steps = Notes.steps.take(2).mapIndexed { index, step ->
+            if (index == 1) step.copy(after = Anchors("com.notes", emptyList())) else step
+        }
+        val scenarios = listOf(
+            Triple(TestPopupExpectation.Required, listOf(page), "fail"),
+            Triple(TestPopupExpectation.Required, listOf(page, popup), "pass"),
+            Triple(TestPopupExpectation.Forbidden, listOf(page, popup), "fail"),
+            Triple(TestPopupExpectation.Allowed, listOf(page), "pass"),
+        )
+        for ((mode, editorWindows, verdict) in scenarios) {
+            val screen = Notes.screen().apply {
+                windows["home"] = listOf(page)
+                windows["editor"] = editorWindows
+            }
+            val sink = Events()
+            val rule = TestAssertionSpec("popup", TestAssertionKind.HARD, "密码错误弹窗",
+                expectedText = "密码错误", afterStepId = "new", popup = mode, popupButton = "确定")
+            val result = replayer(screen, sink).run(RouteChoice(Notes.route(steps), emptyList(),
+                explicitSteps = true, checkpoints = mapOf(1 to listOf(rule))))
+            assertEquals(verdict, sink.all.filterIsInstance<RunEvent.AssertionStep>().single().verdict)
+            if (verdict == "pass") assertEquals(ReplayOutcome.Completed(2), result)
+            else assertEquals("fail", (result as ReplayOutcome.Diverged).error)
+            assertEquals(listOf("新建"), screen.taps)
+        }
+    }
+
+    @Test fun unknownModalStopsBeforeTheCoveredButton() = runTest {
+        val page = UiWindowTree(1, "application", 0, null, "com.notes", true, false, emptyList())
+        val popup = UiWindowTree(2, "application", 1, null, "com.notes", true, true,
+            listOf(UiTreeNode("Dialog", listOf(50, 50, 950, 950), text = "临时提示")))
+        val screen = Notes.screen().apply { windows["home"] = listOf(page, popup) }
+        val sink = Events()
+        val result = replayer(screen, sink).run(RouteChoice(Notes.route(Notes.steps.take(2)), emptyList(), explicitSteps = true))
+        assertEquals("cannot_verify", (result as ReplayOutcome.Diverged).error)
+        assertTrue(screen.taps.isEmpty())
+        assertEquals("未知弹窗", sink.all.filterIsInstance<RunEvent.AssertionStep>().single().description)
     }
 
     @Test fun divergesOnMissingAnchor() = runTest {

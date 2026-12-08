@@ -49,9 +49,10 @@ import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.task.TaskCenterState
 import com.wangzan101.mika.ui.components.EmptyNote
-import com.wangzan101.mika.ui.components.FooterNote
 import com.wangzan101.mika.ui.components.GroupCard
 import com.wangzan101.mika.ui.components.ListRow
+import com.wangzan101.mika.ui.components.FoldContent
+import com.wangzan101.mika.ui.components.PageIntro
 import com.wangzan101.mika.ui.components.PageScaffold
 import com.wangzan101.mika.ui.components.RowValue
 import com.wangzan101.mika.ui.theme.MikaIcons
@@ -134,12 +135,12 @@ fun ScreensContent(
     frames: (String) -> StateFlow<Bitmap?>? = { null },
 ) {
     PageScaffold(ScreensCopy.TITLE, onBack) {
+        PageIntro(ScreensCopy.NOTE)
         if (rows.isEmpty()) {
             EmptyNote(ScreensCopy.EMPTY)
             return@PageScaffold
         }
         rows.forEach { row -> ScreenCard(row, frames(row.key), onOpenConversation) }
-        FooterNote(ScreensCopy.NOTE)
     }
 }
 
@@ -160,7 +161,7 @@ private fun ScreenCard(row: ScreenRow, frames: StateFlow<Bitmap?>?, onOpenConver
                     .clickable { open = !open }.testTag("screens-preview-${row.key}"),
                 fontSize = 13.sp, color = c.accent,
             )
-            if (open && frames != null) LiveFrame(frames)
+            if (frames != null) FoldContent(open) { LiveFrame(frames) }
         }
     }
 }

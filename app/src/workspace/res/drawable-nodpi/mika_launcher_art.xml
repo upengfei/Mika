@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="100dp"
+    android:height="100dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+    <path
+        android:fillColor="@color/shike_icon_background"
+        android:pathData="M0,0 H100 V100 H0 Z" />
+    <path
+        android:pathData="M62,26 C52,26 42,24 36,29 C26,37 29,48 39,50 C47,52 57,48 65,51 C77,55 75,68 67,73 C61,77 48,73 39,73"
+        android:strokeColor="#C5F4D8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="10" />
+    <path
+        android:fillColor="#FF9E79"
+        android:pathData="M70.4,26 a4.6,4.6 0,1 0,9.2,0 a4.6,4.6 0,1 0,-9.2,0 Z M21.4,73 a4.6,4.6 0,1 0,9.2,0 a4.6,4.6 0,1 0,-9.2,0 Z" />
+</vector>

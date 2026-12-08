@@ -15,7 +15,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
 /** A single in-app lookup, with one recorded tool call per exploration step. */
-internal class ExplorationAppSearch(private val packageName: String, private val query: String) {
+internal class ExplorationAppSearch(private val packageName: String, val query: String) {
     enum class Stage { Entry, Locate, Focus, Input, Result, Opened, Finished }
     data class Failure(val message: String, val canContinue: Boolean)
 
@@ -26,6 +26,7 @@ internal class ExplorationAppSearch(private val packageName: String, private val
     private var preTapFocus: UiElement? = null
     private var visualRef: Pair<String, String>? = null
     private var openingScreen: List<UiElement> = emptyList()
+    private var openingWindowId: Int? = null
     private var queryVerified = false
     private var opened = false
 
@@ -104,6 +105,7 @@ internal class ExplorationAppSearch(private val packageName: String, private val
                         val result = matches.single()
                         if (!result.clickable) return failed("找到了同名应用「$query」，但无法核实可点击的入口。")
                         openingScreen = screen.elements
+                        openingWindowId = ExplorationWebView.focusedWindow(screen)
                         val tap = toolName(Verb.Tap) ?: return failed("当前无法打开应用搜索结果。")
                         call(step, tap, result.ref, screen.snapshotId)
                     }
@@ -190,10 +192,17 @@ internal class ExplorationAppSearch(private val packageName: String, private val
         }.toString())
     }
 
-    private fun leftResults(screen: ScreenSnapshot): Boolean =
-        screen.elements.isNotEmpty() && screen.elements != openingScreen &&
-            screen.elements.none { it.editable && it.name.trim() == query } &&
-            entries(screen).isEmpty() && results(screen).isEmpty()
+    private fun leftResults(screen: ScreenSnapshot): Boolean {
+        if (screen.elements.isEmpty() || screen.elements == openingScreen ||
+            screen.elements.any { it.editable && it.name.trim() == query } || entries(screen).isNotEmpty()
+        ) return false
+
+        val sameName = results(screen)
+        if (sameName.isEmpty()) return true
+        // A static title in the destination window can have the same name as the result that was tapped.
+        val window = ExplorationWebView.focusedWindow(screen)
+        return openingWindowId != null && window != null && window != openingWindowId && sameName.none { it.clickable }
+    }
 
     private fun searchApplied(screen: ScreenSnapshot): Boolean =
         queryVerified || screen.elements.any { it.usable() && it.editable && !it.hint && it.name.trim() == query }
@@ -293,7 +302,26 @@ internal class ExplorationAppSearch(private val packageName: String, private val
         private val SEARCH_INPUT_LABELS = APP_SEARCH_LABELS + setOf("搜索", "查找", "search")
         private val REQUEST = Regex("""(?:找到|查找|搜索|定位)\s*(?:「([^」]+)」|『([^』]+)』|“([^”]+)”|([^，。；、！？,;!\n]+?))(?=\s*(?:并|然后|之后|再(?:打开|进入)|[，。；！？,;!\n]|$))""")
         private val APP_NAME = Regex("""[\p{L}\p{N}][\p{L}\p{N} _·-]{0,39}""")
+        private val APPLICATION_SECTIONS = setOf("应用", "apps", "applications")
         private val GENERIC = setOf("应用", "目标应用", "一个应用", "对应应用", "指定应用", "应用列表", "搜索框", "入口")
+
+        fun fromNativeResults(screen: ScreenSnapshot, query: String): ExplorationAppSearch? {
+            val packageName = screen.packageName ?: return null
+            val search = ExplorationAppSearch(packageName, query)
+            with(search) {
+                if (!valid(screen) || ExplorationWebView.region(screen, requireIncomplete = false) != null) return null
+                val field = screen.elements.singleOrNull {
+                    it.usable() && it.editable && !it.hint && it.name.trim() == query
+                } ?: return null
+                if (!field.isSearchInput()) return null
+                val appSection = screen.elements.any {
+                    it.usable() && !it.editable && !it.hint && it.name.trim().lowercase() in APPLICATION_SECTIONS
+                }
+                if (!appSection || results(screen).singleOrNull()?.clickable != true) return null
+                stage = Stage.Result
+            }
+            return search
+        }
 
         fun forTask(packageName: String, task: String): ExplorationAppSearch? {
             val command = task.substringBefore("\nTest task id:").substringBefore("\n\nRequired steps:")

@@ -260,6 +260,28 @@ class AnthropicModelTest {
         assertEquals(listOf(Part.Thinking("想", SignedThinking.signed(endpoint, "sig"))), r.parts)
     }
 
+    @Test fun streamErrorFramesAreRetryable() = runTest {
+        suspend fun streamError(type: String): ModelError {
+            server.enqueue(MockResponse().setHeader("Content-Type", "text/event-stream").setBody(
+                """event: error
+data: {"type":"error","error":{"type":"$type","message":"busy"}}
+
+""",
+            ))
+            return try { model().completeStreaming("s", user, emptyList()) {}; throw AssertionError("no error") } catch (e: ModelError) { e }
+        }
+        assertTrue(streamError("rate_limit_error") is ModelError.RateLimited)
+        assertTrue(streamError("rate_limit_exceeded") is ModelError.RateLimited)
+        val overloaded = streamError("overloaded_error") as ModelError.Server
+        assertEquals(529, overloaded.status)
+        assertTrue(overloaded.message.orEmpty().contains("busy"))
+        val apiError = streamError("api_error") as ModelError.Server
+        assertEquals(500, apiError.status)
+        assertEquals("busy", apiError.detail)
+        assertTrue(apiError.message.orEmpty().contains("busy"))
+        assertTrue(com.wangzan101.mika.core.agent.RetryPolicy.transient(apiError))
+    }
+
     @Test fun marksCacheOnSystemAndTools() = runTest {
         server.enqueue(ok("""{"content":[],"stop_reason":"end_turn"}"""))
         val tools = listOf(ToolSpec("a", "d", """{"type":"object"}"""), ToolSpec("b", "d", """{"type":"object"}"""))

@@ -2,6 +2,7 @@ package com.wangzan101.mika.ui.components
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -58,7 +59,7 @@ import androidx.compose.runtime.getValue
 // ---------- 开关 ----------
 
 /**
- * 开关:44×26,打开时强调蓝。动画 200ms 减速,系统关了动画时直接到位。
+ * 开关:44×26,打开时强调蓝。滑块用弹簧过渡，系统关了动画时直接到位。
  * [onCheckedChange] 为空时只显示(整行可点时用)。
  */
 @Composable
@@ -70,7 +71,11 @@ fun MikaSwitch(
 ) {
     val c = MikaTheme.colors
     val reduce = MikaTheme.reduceMotion
-    val position by animateFloatAsState(if (checked) 1f else 0f, MikaMotion.switch(reduce), label = "switch")
+    val position by animateFloatAsState(
+        if (checked) 1f else 0f,
+        if (reduce) MikaMotion.switch(true) else spring(dampingRatio = 0.78f, stiffness = 570f),
+        label = "switch",
+    )
     val track by animateColorAsState(if (checked) c.accent else c.greySoft, MikaMotion.switch(reduce), label = "switch-track")
     val thumb = c.thumb
     val ring = c.floatShadow.copy(alpha = 0.12f)

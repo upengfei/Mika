@@ -256,13 +256,25 @@ fun normalizedCalendarTimes(times: List<String>): List<String> {
     }.distinct().sorted()
 }
 
-/** 修改下次时间时,日历计划也改用新钟点重复;保存与预览必须共用这份转换。 */
+/**
+ * 修改下次时间时,日历计划把被挪的那个钟点(当前下次时间对应的钟点)换成新钟点,其他钟点保留;
+ * 对不上任何钟点时,只有一个钟点就换掉它,有多个就都保留、加上新钟点。保存与预览必须共用这份转换。
+ */
 fun TriggerDefinition.rescheduledTo(nextAtMs: Long): TriggerDefinition {
     val local = calendarZone?.let { zone ->
         CALENDAR_CLOCK.format(Instant.ofEpochMilli(nextAtMs).atZone(ZoneId.of(zone)))
     }
-    return copy(nextAtMs = nextAtMs, enabled = true, calendarTime = if (calendarTime != null) local else null,
-        calendarTimes = emptyList())
+    val clocks = calendarClocks()
+    // 按下次时间那天的当地日期比瞬间,夏令时跳时被顺延的钟点也认得出;钟点只到分钟,下次时间先截到分钟再比
+    val minute = this.nextAtMs - Math.floorMod(this.nextAtMs, 60_000L)
+    val moved = calendarZone?.let { zone ->
+        val zoneId = ZoneId.of(zone)
+        val day = Instant.ofEpochMilli(minute).atZone(zoneId).toLocalDate()
+        clocks.firstOrNull { day.atTime(LocalTime.parse(it)).atZone(zoneId).toInstant().toEpochMilli() == minute }
+    } ?: clocks.singleOrNull()
+    val times = if (calendarTime == null) emptyList()
+        else normalizedCalendarTimes(listOfNotNull(local) + (clocks - setOfNotNull(moved)))
+    return copy(nextAtMs = nextAtMs, enabled = true, calendarTime = times.firstOrNull(), calendarTimes = times)
 }
 
 /** 编辑/创建时预览:首个不早于 [afterMs] 的触发也计入,再按计划自身的时区与重复规则递进。 */
@@ -314,6 +326,11 @@ class TriggerEngine(private val store: TriggerStore, private val scheduleAlarm: 
     fun setEnabled(id: String, enabled: Boolean, nowMs: Long): Boolean {
         val trigger = store.get(id) ?: return false
         if (enabled && trigger.slotTaken(store.windows())) return false
+        if (!enabled && trigger.conditionGoal != null) {
+            store.windows().filter { it.triggerId == id &&
+                (it.state == TriggerWindowState.Claimed || it.state == TriggerWindowState.Dispatched) }
+                .forEach { store.mark(it.key, TriggerWindowState.Skipped, CONDITION_PLAN_DISABLED) }
+        }
         store.upsert(trigger.copy(enabled = enabled))
         rearm(nowMs)
         return true

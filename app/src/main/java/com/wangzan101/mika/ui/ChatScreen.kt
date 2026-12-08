@@ -233,6 +233,7 @@ fun ChatScreen(
     val recommendedTasks by recommendedTasksFlow.collectAsState()
     val ui by vm.ui.collectAsState()
     var deviceBrowserConversation by remember { mutableStateOf<String?>(null) }
+    var composerFocused by remember { mutableStateOf(false) }
     LaunchedEffect(ui.conversationId, deviceBrowserConversation) {
         if (deviceBrowserConversation != null && deviceBrowserConversation != vm.ui.value.conversationId) deviceBrowserConversation = null
     }
@@ -433,10 +434,10 @@ fun ChatScreen(
                     )
                 },
             ) {
-                if (shouldShowChatEmptyState(ui.exchanges.isEmpty(), ui.blocked != null, input)) {
+                if (shouldShowChatEmptyState(ui.exchanges.isEmpty(), ui.blocked != null, input, composerFocused)) {
                     item("empty") {
                         val starters = if (BuildConfig.BUILD_TYPE == "workspace") recommendedTasks.take(3) else recommendedTasks
-                        EmptyState(ui.conversationId, starters, Modifier.fillParentMaxHeight()) { prompt ->
+                        EmptyState(ui.conversationId, starters, reduceMotion, Modifier.fillParentMaxHeight()) { prompt ->
                             if (input.isEmpty()) vm.input(prompt) else pendingExample = prompt
                         }
                     }
@@ -566,6 +567,7 @@ fun ChatScreen(
                 )
             }) else null,
             draftKey = ui.conversationId,
+            onComposerFocus = { composerFocused = it },
             onText = vm::input,
             mode = ui.composer,
             hasHistory = ui.exchanges.isNotEmpty(),
@@ -585,6 +587,7 @@ fun ChatScreen(
             attachPanel = if (ui.attachEnabled) ({
                 androidx.compose.runtime.key(ui.conversationId) {
                     AttachPanelHost(ui.attachments, onPicked = { vm.attach(it, ui.conversationId) }, onToggle = vm::toggleAttachment,
+                        onCopy = { vm.copyPickedAttachments(it, ui.conversationId) },
                         onDeviceFiles = if (com.wangzan101.mika.settings.FeatureFlags.get(context).deviceFiles()) ({
                             deviceBrowserConversation = vm.libraryTargetConversation()
                         }) else null)
@@ -788,26 +791,38 @@ private fun LazyListState.nearTail(thresholdPx: Int): Boolean {
 
 // ---------- 空对话 ----------
 
-/** 空对话:居中问候 + 一句价值主张 + 自动换行的建议胶囊。点一条把完整提示词填进输入框,改好了再发;一条都没有时不显示。 */
+/** 空对话的星云与示例共用一个选中项；示例只预填输入框。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun EmptyState(conversation: String?, tasks: List<RecommendedTask>, modifier: Modifier = Modifier, onPick: (String) -> Unit) {
+private fun EmptyState(conversation: String?, tasks: List<RecommendedTask>, reduceMotion: Boolean, modifier: Modifier = Modifier, onPick: (String) -> Unit) {
     val c = MikaTheme.colors
     val hour = remember(conversation) { LocalTime.now().hour }
-    Column(
-        modifier.fillMaxWidth().padding(horizontal = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(ChatCopy.greeting(hour), style = MikaType.LargeTitle, color = c.ink, textAlign = TextAlign.Center)
-        Text(ChatCopy.EMPTY_VALUE, Modifier.padding(top = 11.dp), style = EmptyLead, color = c.ink2, textAlign = TextAlign.Center)
-        if (tasks.isNotEmpty()) {
-            Spacer(Modifier.height(28.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                tasks.forEach { task -> SuggestionChip(task.title) { onPick(task.prompt) } }
+    val starters = tasks.take(3)
+    var active by remember(conversation, starters) { mutableIntStateOf(0) }
+    var cycleKey by remember(conversation, starters) { mutableIntStateOf(0) }
+    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val animate = !reduceMotion && !keyboard
+    BoxWithConstraints(modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+        val availableHeight = maxHeight
+        Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+            if (!keyboard && availableHeight >= 202.dp) {
+                ChatAppNebula(starters, active, { active = it; cycleKey++ }, animate,
+                    Modifier.fillMaxWidth().height(if (availableHeight >= 290.dp) 156.dp else 116.dp))
+                Spacer(Modifier.height(8.dp))
+            }
+            Text(ChatCopy.greeting(hour), style = MikaType.LargeTitle, color = c.ink, textAlign = TextAlign.Center)
+            if (availableHeight >= 256.dp && !keyboard) {
+                Text(ChatCopy.EMPTY_VALUE, Modifier.padding(top = 6.dp), style = EmptyLead, color = c.ink2, textAlign = TextAlign.Center)
+            }
+            if (starters.isNotEmpty() && availableHeight >= 92.dp && !keyboard) {
+                Spacer(Modifier.height(12.dp))
+                if (availableHeight < 202.dp) {
+                    starters.firstOrNull()?.let { task -> SuggestionChip(task.title) { onPick(task.prompt) } }
+                } else {
+                    NebulaStarter(starters, active, cycleKey, animate, { active = it }) { task ->
+                        SuggestionChip(task.title) { onPick(task.prompt) }
+                    }
+                }
             }
         }
     }
@@ -825,6 +840,7 @@ private fun SuggestionChip(text: String, onClick: () -> Unit) {
         style = SuggestionText,
         color = c.ink2,
         maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
     )
 }
 
@@ -1586,6 +1602,7 @@ internal fun Composer(
     onVoiceHolding: (Boolean) -> Unit = {},
     sendFromIme: Boolean = false,
     draftKey: String? = null,
+    onComposerFocus: (Boolean) -> Unit = {},
 ) {
     val c = MikaTheme.colors
     var fieldFocused by remember { mutableStateOf(false) }
@@ -1731,6 +1748,7 @@ internal fun Composer(
                             // 面板开着时点输入框:面板让给键盘
                             .onFocusChanged {
                                 fieldFocused = it.isFocused
+                                onComposerFocus(it.isFocused)
                                 if (it.isFocused && panel == Panel.Open) panel = Panel.Yielding
                             },
                         textStyle = MikaType.Body.copy(color = c.ink, textDirection = TextDirection.Content),

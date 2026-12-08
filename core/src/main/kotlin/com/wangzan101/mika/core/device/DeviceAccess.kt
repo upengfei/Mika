@@ -28,6 +28,7 @@ class DeviceCredential(val kind: CredentialKind, val value: CharArray, val revis
 /** 平台适配:唤醒、显示系统凭据页、确认输入目标、输入。绝不改变系统锁屏凭据。 */
 interface DeviceAccessPort {
     suspend fun state(): DeviceState
+    /** 尽力发出亮屏请求。返回值只反映请求是否发出,屏幕是否亮起由调用方读 [state] 判断。 */
     suspend fun wake(): Boolean
     suspend fun dismiss(): Boolean
     /** 安全锁屏还停在通知/指纹页时,尝试一次通用的系统导航来露出凭据页;不识别文字,不输入凭据。 */
@@ -71,7 +72,8 @@ class DeviceAccess(private val port: DeviceAccessPort, private val store: Device
         prepare()?.let { return@withLock it }
         val before = read() ?: return@withLock result("device_unavailable")
         if (before.interactive) return@withLock result("awake", before)
-        if (!port.wake()) return@withLock result("wake_failed", read())
+        // wake() 的返回只说明亮屏请求有没有发出去,不代表屏幕亮没亮:无论返回什么都按系统状态等它亮起再判。
+        port.wake()
         val after = await { it.interactive }
         result(if (after?.interactive == true) "awake" else "wake_failed", after)
     }
@@ -82,15 +84,26 @@ class DeviceAccess(private val port: DeviceAccessPort, private val store: Device
         prepare(authorized)?.let { return@withLock it }
         var now = read() ?: return@withLock result("device_unavailable")
         if (now.ready) return@withLock result("unlocked", now)
-        if (!now.interactive) {
+        val woke = !now.interactive
+        if (woke) {
             if (!allowed()) return@withLock result("disabled", now)
-            if (!port.wake()) return@withLock result("wake_failed", read())
+            port.wake() // 返回值不当作屏幕状态,下面按 interactive 等
             now = await { !allowed() || it.interactive } ?: return@withLock result("device_unavailable")
             if (!allowed()) return@withLock result("disabled", now)
             if (!now.interactive) return@withLock result("wake_failed", now)
         }
         if (!allowed()) return@withLock result("disabled", now)
-        if (!port.dismiss()) return@withLock result("dismiss_failed", read())
+        var dismissed = port.dismiss()
+        var dismissWait = 0L
+        while (!dismissed && woke && dismissWait < waitMs) {
+            delay(pollMs)
+            dismissWait += pollMs
+            if (!allowed()) return@withLock result("disabled", read())
+            now = read() ?: return@withLock result("device_unavailable")
+            if (now.ready) return@withLock result("unlocked", now)
+            dismissed = port.dismiss()
+        }
+        if (!dismissed) return@withLock result("dismiss_failed", read())
         now = await { !allowed() || it.ready || it.secure && it.keyguardShowing } ?: return@withLock result("device_unavailable")
         if (!allowed()) return@withLock result("disabled", now)
         if (now.ready) return@withLock result("unlocked", now)

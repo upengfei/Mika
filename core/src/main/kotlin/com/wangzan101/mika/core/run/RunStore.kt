@@ -20,6 +20,12 @@ data class StoredRun(
     val followUpId: String? = null,
     /** 详细运行记录的编号;进程中断后只读它生成交代,不据此重放工具调用。 */
     val recordId: String? = null,
+    /**
+     * 运行创建(入队)时这个对话的持久代次。对话被删一次代次加一,
+     * 收尾和恢复写回时核对:过期运行写的那一轮不再把已删的对话写回来。
+     * 旧记录没有这一项,当作 0(从没删过的对话也是 0)。
+     */
+    val epoch: Long = 0,
 )
 
 interface RunStore {

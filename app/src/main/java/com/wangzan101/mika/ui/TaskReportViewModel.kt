@@ -1,5 +1,7 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.core.model.takeWhole
+
 import com.wangzan101.mika.R
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.core.record.PlaybackMark
@@ -134,7 +136,7 @@ class TaskReportViewModel(private val store: RunStore, val runId: String) {
 
         internal fun excerpt(answer: String): String {
             val text = answer.trim()
-            return if (text.length <= 240) text else text.take(240).trimEnd() + "…"
+            return if (text.length <= 240) text else text.takeWhole(240).trimEnd() + "…"
         }
     }
 }

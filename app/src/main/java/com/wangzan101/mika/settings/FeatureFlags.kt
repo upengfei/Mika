@@ -210,6 +210,22 @@ class FeatureFlags(private val prefs: SharedPreferences) {
             .commit()
     }
 
+    /** 自定义 logo 的版本号(图在 `files/logo/`,见 `ui/theme/LogoImage.kt`);0 是默认 logo。 */
+    fun logoVersion(): Long = prefs.getLong(LOGO_VERSION, 0L)
+
+    fun logoVersionChanges(): Flow<Long> = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == LOGO_VERSION) trySend(logoVersion())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        send(logoVersion())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.distinctUntilChanged()
+
+    fun setLogoVersion(version: Long) {
+        prefs.edit().putLong(LOGO_VERSION, version).commit()
+    }
+
     /**
      * 允许 Mika 改自己的设置(见 core 的 SelfConfig):模型与 Key、删数据不在允许之列。
      * 默认关;开着的时候任务里才有 settings_list、settings_set 这两件工具。
@@ -440,6 +456,7 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         private const val SKIN_FOCUS = "skin_focus"
         private const val SKIN_ACCENT_FOLLOW = "skin_accent_follow"
         private const val SKIN_HUE = "skin_hue"
+        private const val LOGO_VERSION = "logo_version"
         private val SKIN_KEYS = setOf(SKIN_VERSION, SKIN_SCRIM, SKIN_BLUR, SKIN_FOCUS, SKIN_ACCENT_FOLLOW, SKIN_HUE)
         private const val CAPSULE_MODE = "capsule_mode"
         private const val CAPSULE_RESUME_MODE = "capsule_resume_mode"

@@ -67,6 +67,8 @@ import kotlinx.serialization.json.putJsonObject
 import com.wangzan101.mika.core.net.NetProxy
 import okhttp3.OkHttpClient
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -163,7 +165,8 @@ data class Provider(
      * [verifiedModels] 里。账号登录的那几家模型名是固定的,不算。服务商页对这样在用的模型给「重新测试」。
      */
     fun untested(model: String): Boolean =
-        kind != ProviderConfig.Kind.ChatGpt && kind != ProviderConfig.Kind.Xai && models?.isEmpty() == true && model !in verifiedModels
+        kind != ProviderConfig.Kind.ChatGpt && kind != ProviderConfig.Kind.Xai &&
+            (models?.isEmpty() == true || (savedUntested && model in typedModels)) && model !in verifiedModels
 }
 
 /** OkHttp 把超时换算为 Int 毫秒，秒数必须在换算后仍能存下。 */
@@ -265,6 +268,7 @@ data class ClientSetup(
     val reasoningEffort: String? = null,
     val thinkingTypes: List<String>? = null,
     val readTimeoutSeconds: Int? = null,
+    val followRedirects: Boolean = true,
 )
 
 /** 「测试并保存」试调用(见 [ProviderStore.probe])的结果。 */
@@ -346,6 +350,8 @@ class ProviderStore(
     /** 服务商 id → 加密后的 Key。 */
     private var keys: Map<String, String> = emptyMap()
 
+    private var modelImportId: String? = null
+
     init {
         dir.mkdirs()
         load()
@@ -370,6 +376,159 @@ class ProviderStore(
         _configs.value = if (i >= 0) list.toMutableList().also { it[i] = attached } else list + attached
         if (apiKey != null) setKey(p.id, apiKey)
         writeConfig()
+    }
+
+    @Synchronized
+    internal fun exportModelConfig(includeKeys: Boolean): ModelConfigFile.Contents {
+        val services = _providers.value
+        val uses = _roles.value
+        val models = _configs.value.filter { it.id in uses.referenced }.map { config ->
+            val service = services.first { it.id == config.providerId }
+            val listed = service.models?.firstOrNull { it.id == config.model }
+            val api = listed?.endpoint?.takeUnless { service.accountBased }
+            val caps = config.capabilities
+            ModelConfigFile.Model(
+                config.id, service.id, config.model, caps.toolCalls,
+                service.visionOverrides[config.model] ?: caps.vision,
+                caps.contextTokens, caps.reasoning, caps.promptCaching,
+                api?.let { ModelConfigFile.Endpoint(it.protocol, it.baseUrl, it.reasoningField) },
+                listed?.reasoningEfforts, listed?.thinkingTypes,
+            )
+        }
+        return ModelConfigFile.Contents(
+            ModelConfigFile.Settings(
+                services.map { ModelConfigFile.Service(it.id, it.name, it.kind, it.baseUrl, it.signIn) },
+                models,
+                ModelConfigFile.Uses(
+                    main = uses.main,
+                    vision = (uses.vision as? RoleChoice.Model)?.configId,
+                    visionUsesMain = uses.vision == RoleChoice.SameAsMain,
+                    light = (uses.light as? RoleChoice.Model)?.configId,
+                    fallbacks = uses.mainFallbacks,
+                    efforts = uses.reasoningEfforts,
+                ),
+            ),
+            if (includeKeys) services.filterNot { it.accountBased }.mapNotNull { service ->
+                providerKey(service.id)?.takeIf(String::isNotEmpty)?.let { service.id to it }
+            }.toMap() else emptyMap(),
+        )
+    }
+
+    internal data class ImportProbe(val model: ProviderConfig, val provider: Provider, val endpoint: ModelEndpoint?, val needsTools: Boolean)
+
+    internal class ModelImport(
+        val originalProviders: List<Provider>,
+        val originalConfigs: List<ProviderConfig>,
+        val originalRoles: RoleChoices,
+        val keyRevisions: Map<String, Long>,
+        val providers: List<Provider>,
+        val configs: List<ProviderConfig>,
+        val roles: RoleChoices,
+        val probes: List<ImportProbe>,
+        val fileProviders: List<Provider>,
+        val existingKeys: Set<String>,
+        val importedKeys: Map<String, String>,
+    )
+
+    @Synchronized
+    internal fun prepareModelImport(contents: ModelConfigFile.Contents): ModelImport {
+        val (services, models, uses) = contents.settings
+        val oldProviders = _providers.value
+        val oldConfigs = _configs.value
+        val oldRoles = _roles.value
+        val nextProviders = oldProviders.associateBy(Provider::id).toMutableMap()
+        val additions = mutableMapOf<String, String>()
+        val existingKeys = mutableSetOf<String>()
+        val byService = services.associate { service ->
+            val existing = oldProviders.firstOrNull(service::matches)
+            var provider = existing ?: service.asProvider(newId())
+            val imported = models.filter { it.service == service.id }
+            if (imported.isNotEmpty()) {
+                val listed = provider.models.orEmpty().associateBy(ListedModel::id).toMutableMap()
+                imported.forEach { model ->
+                    val fromFile = model.asListed()
+                    listed[model.name] = listed[model.name]?.copy(
+                        endpoint = fromFile.endpoint, reasoningEfforts = fromFile.reasoningEfforts,
+                        thinkingTypes = fromFile.thinkingTypes, unsupportedApis = emptyList(),
+                    ) ?: fromFile
+                }
+                provider = provider.copy(models = listed.values.toList(), typedModels = provider.typedModels +
+                    imported.map { it.name }.filter { name -> existing?.models.orEmpty().none { it.id == name } })
+            }
+            nextProviders[provider.id] = provider
+            if (providerKey(provider.id) != null) existingKeys += provider.id
+            else contents.keys[service.id]?.let { additions[provider.id] = it }
+            service.id to provider
+        }
+        val mainIds = setOfNotNull(uses.main) + uses.fallbacks
+        val probes = models.map { model ->
+            val provider = byService.getValue(model.service)
+            val id = oldConfigs.firstOrNull { it.providerId == provider.id && it.model == model.name }?.id ?: newId()
+            val tools = model.id in mainIds
+            val caps = model.capabilities().let { if (tools) it.copy(toolCalls = true) else it }
+            val config = ProviderConfig(id, provider.kind, provider.baseUrl, model.name, caps, provider.name, provider.id)
+            model.id to ImportProbe(config, provider, model.api?.asEndpoint(), tools)
+        }.toMap()
+        val importedRoles = uses.mapTo(probes.mapValues { it.value.model.id })
+        val nextRoles = when {
+            probes.isEmpty() -> oldRoles
+            importedRoles.main != null -> importedRoles
+            else -> importedRoles.copy(
+                main = oldRoles.main,
+                mainFallbacks = (oldRoles.mainFallbacks + importedRoles.mainFallbacks)
+                    .filterNot { it == oldRoles.main }.distinct().take(MAX_MAIN_FALLBACKS),
+                reasoningEfforts = importedRoles.reasoningEfforts +
+                    oldRoles.reasoningEfforts.filterKeys { it == ModelRole.Main },
+            )
+        }
+        val importedConfigs = probes.values.map(ImportProbe::model).associateBy(ProviderConfig::id)
+        val nextConfigs = (oldConfigs.associateBy(ProviderConfig::id) + importedConfigs).values.filter { it.id in nextRoles.referenced }
+        return ModelImport(oldProviders, oldConfigs, oldRoles, _providerKeyRevisions.value,
+            nextProviders.values.toList(), nextConfigs, nextRoles, probes.values.toList(), byService.values.toList(), existingKeys, additions)
+    }
+
+    @Synchronized
+    internal fun modelImportCurrent(plan: ModelImport): Boolean =
+        _providers.value == plan.originalProviders && _configs.value == plan.originalConfigs &&
+            _roles.value == plan.originalRoles && _providerKeyRevisions.value == plan.keyRevisions
+
+    @Synchronized
+    internal fun modelImportKey(plan: ModelImport, providerId: String): String? {
+        if (!modelImportCurrent(plan)) throw ModelImportChanged()
+        return providerKey(providerId) ?: plan.importedKeys[providerId]
+    }
+
+    @Synchronized
+    internal fun saveModelImport(plan: ModelImport, verified: Set<String>): Boolean {
+        if (!modelImportCurrent(plan)) return false
+        val verifiedByProvider = plan.probes.filter { it.model.id in verified }.groupBy { it.provider.id }
+        val services = plan.providers.map { provider ->
+            val checked = verifiedByProvider[provider.id].orEmpty().map { it.model.model }
+            if (checked.isEmpty()) provider
+            else provider.copy(verifiedModels = provider.verifiedModels + checked,
+                savedUntested = provider.savedUntested && provider.typedModels.any { it !in provider.verifiedModels && it !in checked })
+        }
+        val encrypted = plan.importedKeys.mapValues { (_, key) ->
+            val plain = key.encodeToByteArray()
+            try { encode(cipher.encrypt(plain)) } finally { plain.fill(0) }
+        }
+        val importId = if (encrypted.isEmpty()) modelImportId else UUID.randomUUID().toString()
+        // 只有配置文件提交了同一个标记，载入时才采纳暂存的密钥。
+        if (encrypted.isNotEmpty()) writeAtomically(keyFile, buildJsonObject {
+            keys.forEach { (id, existing) -> put(id, existing) }
+            putJsonObject("pendingModelImport") {
+                put("id", importId)
+                putJsonObject("keys") { encrypted.forEach { (id, value) -> put(id, value) } }
+            }
+        }.toString())
+        writeAtomically(configFile, configJson(services, plan.configs, plan.roles, importId))
+        modelImportId = importId
+        keys = keys + encrypted
+        _providerKeyRevisions.value += encrypted.keys.associateWith { (_providerKeyRevisions.value[it] ?: 0L) + 1 }
+        _providers.value = services
+        _configs.value = plan.configs
+        _roles.value = plan.roles
+        return true
     }
 
     /** 这个模型配置所属服务商的 Key。 */
@@ -824,11 +983,17 @@ class ProviderStore(
     suspend fun probe(
         kind: ProviderConfig.Kind, baseUrl: String, apiKey: String?, sessionHeader: String?,
         model: String, endpoint: ModelEndpoint?, caps: Capabilities,
+        requireTool: Boolean = true, followRedirects: Boolean = true,
     ): ProbeResult {
-        val cfg = ProviderConfig(PROBE_ID, kind, baseUrl, model, caps.copy(toolCalls = true))
-        val m = modelFactory(cfg, apiKey, endpoint, ClientSetup(headers(sessionHeader, ModelSession.fresh()), PROBE_MAX_TOKENS))
+        val cfg = ProviderConfig(PROBE_ID, kind, baseUrl, model, caps.copy(toolCalls = requireTool))
+        val m = modelFactory(cfg, apiKey, endpoint, ClientSetup(
+            headers(sessionHeader, ModelSession.fresh()), PROBE_MAX_TOKENS, followRedirects = followRedirects,
+        ))
         return try {
-            val reply = m.complete(PROBE_SYSTEM, listOf(Message(Role.User, listOf(Part.Text(PROBE_TEXT)), Author.Mika)), listOf(PROBE_TOOL))
+            val text = if (requireTool) PROBE_TEXT else "Reply with OK."
+            val reply = m.complete(if (requireTool) PROBE_SYSTEM else "This is a connection test.",
+                listOf(Message(Role.User, listOf(Part.Text(text)), Author.Mika)),
+                if (requireTool) listOf(PROBE_TOOL) else emptyList())
             if (reply.parts.any { it is Part.ToolCall }) ProbeResult.ToolCalled else ProbeResult.NoToolCall
         } catch (e: ModelError) {
             ProbeResult.Failed(e)
@@ -1032,7 +1197,8 @@ class ProviderStore(
         val baseUrl = if (cfg.kind == ProviderConfig.Kind.Xai) {
             provider(cfg.providerId)?.baseUrl?.takeIf { it.isNotBlank() } ?: adapterBase
         } else adapterBase
-        val defaultHttp = http
+        val defaultHttp = if (setup.followRedirects) http else http.newBuilder()
+            .followRedirects(false).followSslRedirects(false).build()
         val http = setup.readTimeoutSeconds
             ?.takeIf { it in MODEL_READ_TIMEOUT_SECONDS }
             ?.let { seconds -> defaultHttp.newBuilder().readTimeout(seconds.toLong(), TimeUnit.SECONDS).build() }
@@ -1087,11 +1253,17 @@ class ProviderStore(
             val root = json.parseToJsonElement(configFile.readText()).jsonObject
             _providers.value = root["services"]?.jsonArray?.mapNotNull { runCatching { providerOf(it.jsonObject) }.getOrNull() }.orEmpty()
             _configs.value = root["providers"]?.jsonArray?.mapNotNull { runCatching { configOf(it.jsonObject) }.getOrNull() }.orEmpty()
+            modelImportId = (root["modelImportId"] as? JsonPrimitive)?.content
             val uses = root["uses"]?.jsonObject
             _roles.value = if (uses != null) choicesOf(uses) else migrateRoles(root["roles"]?.jsonObject)
         }
         if (keyFile.isFile) runCatching {
-            keys = json.parseToJsonElement(keyFile.readText()).jsonObject.mapValues { it.value.jsonPrimitive.content }
+            val root = json.parseToJsonElement(keyFile.readText()).jsonObject
+            val pending = root["pendingModelImport"] as? JsonObject
+            keys = root.mapNotNull { (id, value) -> (value as? JsonPrimitive)?.let { id to it.content } }.toMap()
+            if (pending != null && modelImportId != null && pending["id"]?.jsonPrimitive?.content == modelImportId) {
+                keys = keys + pending["keys"]!!.jsonObject.mapValues { it.value.jsonPrimitive.content }
+            }
         }
         migrate()
         repairStaleContextDefaults()
@@ -1275,8 +1447,14 @@ class ProviderStore(
 
     private fun writeConfig() = writeAtomically(configFile, configJson())
 
-    private fun configJson(providers: List<Provider> = _providers.value): String {
+    private fun configJson(
+        providers: List<Provider> = _providers.value,
+        configs: List<ProviderConfig> = _configs.value,
+        roles: RoleChoices = _roles.value,
+        importId: String? = modelImportId,
+    ): String {
         val root = buildJsonObject {
+            importId?.let { put("modelImportId", it) }
             putJsonArray("services") {
                 providers.forEach { p ->
                     addJsonObject {
@@ -1326,7 +1504,7 @@ class ProviderStore(
                 }
             }
             putJsonArray("providers") {
-                _configs.value.forEach { c ->
+                configs.forEach { c ->
                     addJsonObject {
                         put("id", c.id); put("providerId", c.providerId); put("name", c.name); put("kind", c.kind.name)
                         put("baseUrl", c.baseUrl); put("model", c.model)
@@ -1339,18 +1517,18 @@ class ProviderStore(
             }
             putJsonObject("uses") {
                 ModelRole.entries.forEach { role ->
-                    when (val c = _roles.value[role]) {
+                    when (val c = roles[role]) {
                         is RoleChoice.Model -> putJsonObject(role.name) {
                             put("use", USE_MODEL); put("config", c.configId)
-                            _roles.value.reasoningEfforts[role]?.let { put("reasoningEffort", it) }
+                            roles.reasoningEfforts[role]?.let { put("reasoningEffort", it) }
                         }
                         RoleChoice.SameAsMain -> putJsonObject(role.name) { put("use", USE_MAIN) }
                         RoleChoice.Off -> putJsonObject(role.name) { put("use", USE_NONE) }
                         null -> Unit
                     }
                 }
-                if (_roles.value.mainFallbacks.isNotEmpty()) putJsonArray("MainFallbacks") {
-                    _roles.value.mainFallbacks.forEach { add(it) }
+                if (roles.mainFallbacks.isNotEmpty()) putJsonArray("MainFallbacks") {
+                    roles.mainFallbacks.forEach { add(it) }
                 }
             }
         }
@@ -1362,10 +1540,7 @@ class ProviderStore(
     private fun writeAtomically(f: File, text: String) {
         val tmp = File(f.parentFile, f.name + ".tmp")
         tmp.writeText(text)
-        if (!tmp.renameTo(f)) {
-            f.delete()
-            check(tmp.renameTo(f)) { "cannot write ${f.name}" }
-        }
+        Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
     private fun encode(b: ByteArray) = Base64.getEncoder().encodeToString(b)

@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.trigger
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -39,6 +40,20 @@ class TriggerToggleTest {
     @Test fun enabledPlansCanAlwaysBePaused() {
         val plan = plan(enabled = true)
         assertTrue(plan.canToggle(listOf(window(plan.nextAtMs))))
+    }
+
+    @Test fun pausingAConditionPlanSkipsItsInFlightWindow() {
+        val plan = plan(enabled = true).copy(conditionGoal = "price above 100")
+        val checking = window(plan.nextAtMs, TriggerWindowState.Dispatched)
+        val store = MemoryTriggerStore(TriggerSnapshot(listOf(plan), listOf(checking)))
+
+        assertTrue(TriggerEngine(store, {}, dispatch = { _, _ -> }).setEnabled(plan.id, false, now))
+
+        val skipped = store.windows().single { it.key == checking.key }
+        assertEquals(TriggerWindowState.Skipped, skipped.state)
+        assertEquals(CONDITION_PLAN_DISABLED, skipped.reason)
+        assertTrue(store.windows().none { it.state == TriggerWindowState.Dispatched })
+        assertFalse(store.get(plan.id)!!.enabled)
     }
 
     @Test fun repeatingPlansStayToggleable() {

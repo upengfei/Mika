@@ -16,6 +16,7 @@
     <string name="mp_plan_revision_unavailable" translatable="false">绑定的用例版本不可用。</string>
     <string name="mp_plan_no_target" translatable="false">用例未指定被测应用。</string>
     <string name="mp_plan_target_unavailable" translatable="false">被测应用未安装或不可用。</string>
+    <string name="mp_plan_target_on_main" translatable="false">被测应用已移到主屏，定时回归受阻。</string>
     <string name="mp_plan_target_changed" translatable="false">被测应用不可用，或版本在排队期间发生变化。</string>
     <string name="mp_plan_unsupported" translatable="false">当前版本不支持定时测试用例。</string>
     <string name="mp_plan_app_closed" translatable="false">Shike 已退出。</string>

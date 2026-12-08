@@ -1,5 +1,6 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.ui.components.PageEnter
 import com.wangzan101.mika.i18n.AppLanguage
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -86,6 +87,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var monitor: SystemStatusMonitor
     private var requestedConversation by mutableStateOf<String?>(null)
     private var requestedExploration by mutableStateOf<String?>(null)
+    private var requestedTestReport by mutableStateOf<String?>(null)
     private var requestedCalls by mutableStateOf(false)
     private var requestedCallHistoryId by mutableStateOf<String?>(null)
     private var openTeach by mutableStateOf(false)
@@ -114,6 +116,7 @@ class MainActivity : ComponentActivity() {
         }
         requestedConversation = intent.getStringExtra(EXTRA_OPEN_CONVERSATION)
         requestedExploration = takeExploration(intent)
+        requestedTestReport = takeTestReport(intent)
         requestedCalls = intent.getBooleanExtra(EXTRA_OPEN_CALLS, false)
         requestedCallHistoryId = intent.getStringExtra(EXTRA_CALL_HISTORY_ID)
         takeTeach(intent)
@@ -150,6 +153,8 @@ class MainActivity : ComponentActivity() {
                         onTeachOpened = { openTeach = false },
                         requestedExploration = requestedExploration,
                         onExplorationOpened = { requestedExploration = null },
+                        requestedTestReport = requestedTestReport,
+                        onTestReportOpened = { requestedTestReport = null },
                     )
                 }
             }
@@ -163,6 +168,7 @@ class MainActivity : ComponentActivity() {
         shareJob?.cancel()
         requestedConversation = intent.getStringExtra(EXTRA_OPEN_CONVERSATION)
         requestedExploration = takeExploration(intent)
+        requestedTestReport = takeTestReport(intent)
         requestedCalls = intent.getBooleanExtra(EXTRA_OPEN_CALLS, false)
         requestedCallHistoryId = intent.getStringExtra(EXTRA_CALL_HISTORY_ID)
         if (requestedConversation != null || intent.getBooleanExtra(EXTRA_OPEN_TEACH, false)) {
@@ -342,9 +348,14 @@ class MainActivity : ComponentActivity() {
         intent.removeExtra(EXTRA_OPEN_EXPLORATION)
     }
 
+    private fun takeTestReport(intent: Intent): String? = intent.getStringExtra(EXTRA_OPEN_TEST_REPORT).also {
+        intent.removeExtra(EXTRA_OPEN_TEST_REPORT)
+    }
+
     companion object {
         const val EXTRA_OPEN_CONVERSATION = "open_conversation"
         internal const val EXTRA_OPEN_EXPLORATION = "open_test_exploration"
+        internal const val EXTRA_OPEN_TEST_REPORT = "open_test_report"
         const val EXTRA_OPEN_CALLS = "open_calls"
         const val EXTRA_CALL_HISTORY_ID = "call_history_id"
         const val EXTRA_OPEN_TEACH = "open_teach"
@@ -389,6 +400,8 @@ private fun MikaRoot(
     onTeachOpened: () -> Unit,
     requestedExploration: String?,
     onExplorationOpened: () -> Unit,
+    requestedTestReport: String?,
+    onTestReportOpened: () -> Unit,
 ) {
     val context = LocalContext.current
     var focusedCallHistoryId by remember { mutableStateOf<String?>(null) }
@@ -441,6 +454,14 @@ private fun MikaRoot(
     val readyUpdate by app.automaticUpdates.ready.collectAsState()
     LaunchedEffect(requestedExploration) {
         if (workspace && requestedExploration != null) nav.home()
+    }
+    LaunchedEffect(requestedTestReport) {
+        if (workspace && requestedTestReport != null) {
+            scheduledReportId = requestedTestReport
+            nav.home()
+            nav.push(Route.TestRunReport)
+            onTestReportOpened()
+        }
     }
     LaunchedEffect(requestedConversation) {
         if (requestedConversation != null) {
@@ -536,6 +557,7 @@ private fun MikaRoot(
     val back: () -> Unit = { nav.back() }
     // 聊天页离开组合树时保留列表位置和输入内容，返回设置页等子页面后原样恢复。
     val screenStates = rememberSaveableStateHolder()
+    PageEnter(nav.current) {
     when (nav.current) {
         Route.PhoneSetup -> PhoneSetupScreen(status, setupRepair, onFix, onboarding = onboarding == OnboardingStep.Phone) {
             phoneSetup.markGuideSeen()
@@ -805,6 +827,7 @@ private fun MikaRoot(
             nav.reset()
         })
         Route.Calls -> CallSettingsScreen(app.calls, onBack = back, standalone = true, initialHistoryCallId = focusedCallHistoryId)
+    }
     }
 }
 

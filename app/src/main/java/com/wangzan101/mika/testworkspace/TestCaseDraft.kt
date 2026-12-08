@@ -1,5 +1,7 @@
 package com.wangzan101.mika.testworkspace
 
+import com.wangzan101.mika.core.automation.TestAssertionKind
+import com.wangzan101.mika.core.automation.TestAssertionSpec
 import com.wangzan101.mika.core.automation.TestModelPolicy
 import com.wangzan101.mika.core.automation.TestStepSpec
 import com.wangzan101.mika.core.automation.TestTaskContract
@@ -16,6 +18,22 @@ import com.wangzan101.mika.core.record.RunEvent
 
 /** Builds a replayable case from successful UI actions without copying screen contents or typed values. */
 object TestCaseDraft {
+    // Match explicit visible-text expectations and require an unambiguous recorded action.
+    private val expectation = Regex("""(?:点击|点按)[「『“"']?([^「」『』“”"'，。；、\n]{1,40}?)[」』”"']?(?:按钮)?后[，, ]*(?:应当|应该|应|必须)(?:进入|显示|出现|看到)[「『“"']?([^「」『』“”"'，。；、\n]{1,60})""")
+
+    internal fun suggestedAssertions(goal: String, steps: List<TestStepSpec>): List<TestAssertionSpec> =
+        expectation.findAll(goal).mapIndexedNotNull { index, match ->
+            val (action, expected) = match.destructured
+            val label = action.trim().removeSuffix("按钮").trim()
+            val text = expected.trim().takeIf(String::isNotEmpty) ?: return@mapIndexedNotNull null
+            val step = steps.singleOrNull {
+                it.uiAction == TestUiAction.Tap &&
+                    it.instruction.removePrefix("点击").trim().removeSuffix("按钮").trim() == label
+            } ?: return@mapIndexedNotNull null
+            TestAssertionSpec("expected-${index + 1}", TestAssertionKind.HARD, "确认出现「$text」",
+                expectedText = text, afterStepId = step.id)
+        }.toList()
+
     fun fromExploration(contract: TestTaskContract, events: List<RunEvent>, id: String): TestTaskContract? {
         val draft = fromRun(contract.command, events.filterIsInstance<RunEvent.Activity>(), id)?.copy(targetApp = contract.targetApp)
             ?: return null
@@ -42,7 +60,8 @@ object TestCaseDraft {
                 else -> return draft
             }
         }
-        return if (steps.firstOrNull()?.uiAction in setOf(TestUiAction.Open, TestUiAction.Reopen)) draft.copy(steps = steps) else draft
+        if (steps.firstOrNull()?.uiAction !in setOf(TestUiAction.Open, TestUiAction.Reopen)) return draft
+        return draft.copy(steps = steps, assertions = suggestedAssertions(contract.command, steps))
     }
 
     fun fromRun(goal: String, activities: List<RunEvent.Activity>, id: String): TestTaskContract? {

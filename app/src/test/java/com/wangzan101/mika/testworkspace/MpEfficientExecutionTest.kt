@@ -51,6 +51,17 @@ class MpEfficientExecutionTest {
         assertFalse(policy(version = "2").allowReplay(goal, route))
     }
 
+    @Test fun fixedRegressionCanCompleteWithoutAssertions() = runBlocking {
+        val p = TestFastReplay(goal, contract.copy(assertions = emptyList()), "r1", route, { "1#1" }, { it },
+            trustedMode = TestRunMode.Regression)
+        assertTrue(p.directReplay(goal))
+        val end = requireNotNull(p.completeReplay(goal, route))
+        assertEquals("执行完成，未验收", end.answer)
+        assertFalse(end.reviewed)
+        p.acceptedCompletion(end)
+        assertEquals(RunOutcome.Done, p.localOutcome(end)?.outcome)
+    }
+
     @Test fun completionUsesFreshVerificationAndOutcomeOnlyAfterAcceptance() = runBlocking {
         var checks = 0
         val p = policy(verify = { checks++; it.copy(verified = true, reviewed = true) })

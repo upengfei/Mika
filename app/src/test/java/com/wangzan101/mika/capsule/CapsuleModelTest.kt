@@ -537,4 +537,29 @@ class CapsuleModelTest {
         // 有任务时照旧是任务
         assertEquals(CapsuleKind.Running, shown(model.update(notices(2, run("a", running("在搜")), mode = CapsuleMode.DuringTasks), 0)).kind)
     }
+
+    @Test fun unseenResultStaysUntilTheConversationIsViewed() {
+        val done = run("a", TaskState.Succeeded("好了"))
+        model.update(inputs(done), 0)
+        assertEquals(listOf("a"), model.unseen().map { it.key })
+        model.update(inputs(), CapsuleModel.LINGER_MS)
+        assertEquals(listOf("a"), model.unseen().map { it.key })
+        model.update(inputs(foreground = true).copy(viewing = "c-a"), CapsuleModel.LINGER_MS + 1)
+        assertTrue(model.unseen().isEmpty())
+        val again = run("b", TaskState.Failed("没点到", FailKind.Model))
+        model.update(inputs(again), 0)
+        model.forget("c-b")
+        assertTrue(model.unseen().isEmpty())
+        model.update(inputs(done, mode = CapsuleMode.Off), 1)
+        assertTrue(model.unseen().isEmpty())
+    }
+
+    @Test fun openingTheResultCardMarksItsResultAsViewed() {
+        val done = run("a", TaskState.Succeeded("好了"))
+        model.update(inputs(done), 0)
+        assertEquals(listOf("a"), model.unseen().map { it.key })
+        model.update(inputs(done, cardOpen = true), 1)
+        assertTrue(model.unseen().isEmpty())
+    }
+
 }

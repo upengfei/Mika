@@ -1,5 +1,6 @@
 package com.wangzan101.mika.testworkspace
 
+import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.agent.*
 import com.wangzan101.mika.core.automation.*
 import com.wangzan101.mika.core.knowledge.GuideCatalog
@@ -51,8 +52,12 @@ class TestFastReplay(
         if (task != goal || route == null || route.disabled || route.id != (authored?.route?.id ?: boundRouteId) || route.steps.isEmpty()) return false
         if (spec.targetApp.isNullOrBlank() || spec.targetApp !in route.packages) return false
         if (fixedRegression(task) && route.packages.any { it != spec.targetApp }) return false
-        if (spec.assertions.none { it.required && it.kind == TestAssertionKind.HARD }) return false
-        if (spec.assertions.any { it.kind != TestAssertionKind.HARD || it.expectedText.isNullOrBlank() }) return false
+        // Fixed regression can execute a trusted route even without a final hard assertion.
+        if (trustedMode != TestRunMode.Regression) {
+            if (spec.assertions.none { it.required && it.kind == TestAssertionKind.HARD }) return false
+            if (spec.assertions.any { it.kind != TestAssertionKind.HARD || (it.popup == null && it.expectedText.isNullOrBlank()) }) return false
+        }
+        if (spec.assertions.any { it.afterStepId != null } && route.id != authored?.route?.id) return false
         return versionsMatch(route)
     }
 
@@ -62,9 +67,15 @@ class TestFastReplay(
         if (!eligible(task, route)) return null
         val end = try {
             verify(TaskState.Succeeded("已按保存路线完成操作，正在核查测试结果。", verified = false, reviewed = false))
-        } catch (e: CancellationException) { throw e } catch (_: Exception) {
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e is AppAccessDenied && e.code == AppAccessDenied.TEST_TARGET_ON_MAIN) throw e
             TaskState.Succeeded("操作已完成，断言证据暂不可用。", verified = false, reviewed = true,
                 note = "核查不可用，结果待验证", unconfirmed = listOf("断言核查不可用"))
+        }
+        if (contract?.assertions?.isEmpty() == true) {
+            return end.copy(answer = "执行完成，未验收", reviewed = false, verified = false).also { checked = it }
         }
         // A failed/unknown assertion ends the run with evidence; do not repeat already performed writes.
         return end.copy(answer = if (end.verified && end.reviewed && end.unconfirmed.isEmpty())
@@ -76,6 +87,7 @@ class TestFastReplay(
     override fun acceptedCompletion(end: TaskState.Succeeded) { if (end === checked) accepted = end }
 
     fun localOutcome(end: TaskState): JudgedOutcome? = accepted?.takeIf { it === end }?.let {
+        if (contract?.assertions?.isEmpty() == true) return@let JudgedOutcome(RunOutcome.Done, "执行完成，未验收")
         if (it.verified && it.reviewed && it.unconfirmed.isEmpty()) JudgedOutcome(RunOutcome.Done, "保存路线执行完成，当前页面必需硬断言通过")
         else JudgedOutcome(RunOutcome.Partial, it.note ?: "测试断言未通过或证据不足")
     }

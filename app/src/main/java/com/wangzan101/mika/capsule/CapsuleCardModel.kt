@@ -101,14 +101,17 @@ object CapsuleCards {
      * 再没有是 [idle](为 null 就收起)。选出的那件是任务卡片还是对话卡片见 [taskCard]。
      *
      * [idle] 是用户此刻在的那个对话([CardView.Chat.current])时,别的对话里已结束、还挂着的结果不把卡片抢过去:
-     * 否则在对话页新开一个对话,点开胶囊看到的还是上一个对话的结果卡片。
+     * 否则在对话页新开一个对话,点开胶囊看到的还是上一个对话的结果卡片。跟着的对话([follow])里已结束的那件不在此列,照旧显示它的结果。
      */
     fun of(runs: List<CardRun>, follow: String? = null, idle: CardView.Chat? = null, kept: KeptPage? = null): CardView? {
-        val pick = follow?.let { f ->
+        val followed = follow?.let { f ->
             runs.firstOrNull { it.run.conversationId == f && it.kind.active } ?: runs.firstOrNull { it.run.conversationId == f }
-        } ?: runs.firstOrNull()
-        // 只顶掉「别的对话里已结束、还挂着」的那件;一件都没有时留下来那页照旧是它的卡片(见 kept 一路)
-        val elsewhere = idle?.current == true && pick != null && !pick.kind.active && pick.run.conversationId != idle.conversationId
+        }
+        if (followed == null && follow != null && idle?.target == follow) return idle
+        val pick = followed ?: runs.firstOrNull()
+        // 只顶掉「别的对话里已结束、还挂着」的那件(跟着的对话除外);一件都没有时留下来那页照旧是它的卡片(见 kept 一路)
+        val elsewhere = idle?.current == true && pick != null && !pick.kind.active && pick.run.conversationId != idle.conversationId &&
+            pick.run.conversationId != follow
         if (elsewhere) return idle
         pick ?: return kept?.let(CardView::Kept) ?: idle
         return if (taskCard(pick)) CardView.Detail(pick, content(pick))

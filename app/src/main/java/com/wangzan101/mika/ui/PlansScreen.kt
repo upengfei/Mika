@@ -1,5 +1,6 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.ui.components.PageIntro
 import com.wangzan101.mika.R
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.i18n.trPlural
@@ -28,6 +29,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wangzan101.mika.core.trigger.CONDITION_COOLDOWN
 import com.wangzan101.mika.core.trigger.CONDITION_NOT_MET
+import com.wangzan101.mika.core.trigger.CONDITION_PLAN_DISABLED
 import com.wangzan101.mika.core.trigger.CONDITION_PLAN_EDITED
 import com.wangzan101.mika.core.trigger.ConditionNotify
 import com.wangzan101.mika.core.trigger.TriggerDefinition
@@ -101,7 +103,9 @@ fun PlansScreen(context: Context, onBack: () -> Unit, onOpenConversation: (Strin
             .onFailure { error = it.message ?: tr(R.string.op_failed) }
             .isSuccess
 
-    val (running, stopped) = snapshot.triggers.sortedBy { it.nextAtMs }.partition { it.enabled }
+    val ordered = snapshot.triggers.sortedBy { it.nextAtMs }
+    val running = ordered.filter { planShownAsRunning(it, snapshot.windows) }
+    val stopped = ordered.filter { it !in running }
     val shown = if (segment == 0) running else stopped
 
     SubPage(
@@ -112,6 +116,7 @@ fun PlansScreen(context: Context, onBack: () -> Unit, onOpenConversation: (Strin
             })
         },
     ) {
+        PageIntro(tr(R.string.shike_intro_plans))
         if (!exact) {
             StateCard(
                 MikaIcons.Alarm, ExactAlarmGuide.TITLE, tr(R.string.plans_alarm_body),
@@ -253,6 +258,7 @@ private fun PlanRow(plan: TriggerDefinition, last: TriggerWindow?, first: Boolea
     onClick: () -> Unit, onToggle: (Boolean) -> Unit) {
     val status = when {
         plan.enabled -> tr(R.string.drawer_running)
+        last?.state in RUN_IN_FLIGHT -> tr(R.string.plans_running_now)
         last?.state == TriggerWindowState.Delivered -> tr(R.string.plans_done)
         last?.state == TriggerWindowState.Skipped -> tr(R.string.plans_checked)
         last?.state == TriggerWindowState.Failed -> tr(R.string.step_failed)
@@ -300,12 +306,23 @@ private fun lastResult(plan: TriggerDefinition, w: TriggerWindow): String {
     else tr(R.string.plans_last, formatPlanTime(w.dueAtMs), windowLabel(w))
 }
 
+private val RUN_IN_FLIGHT = setOf(
+    TriggerWindowState.Claimed, TriggerWindowState.Dispatched, TriggerWindowState.ActionDispatched,
+)
+
+/** 一次性计划认领后会先关掉开关,但这次还在跑时仍算运行中。 */
+private fun planShownAsRunning(plan: TriggerDefinition, windows: List<TriggerWindow>): Boolean {
+    if (plan.enabled) return true
+    val last = windows.filter { it.triggerId == plan.id }.maxByOrNull { it.dueAtMs }
+    return last?.state in RUN_IN_FLIGHT
+}
+
 private fun windowLabel(w: TriggerWindow): String = when (w.state) {
     TriggerWindowState.Delivered -> tr(R.string.plans_delivered)
     TriggerWindowState.Skipped -> when (w.reason) {
         CONDITION_NOT_MET -> tr(R.string.plans_not_met)
         CONDITION_COOLDOWN -> tr(R.string.plans_cooldown)
-        CONDITION_PLAN_EDITED -> tr(R.string.trace_cancelled)
+        CONDITION_PLAN_EDITED, CONDITION_PLAN_DISABLED -> tr(R.string.trace_cancelled)
         else -> tr(R.string.plans_unchanged)
     }
     TriggerWindowState.Failed -> tr(R.string.step_failed)

@@ -1,5 +1,6 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.ui.components.PageIntro
 import android.app.TimePickerDialog
 import android.text.format.DateFormat
 import androidx.compose.ui.semantics.contentDescription
@@ -19,6 +20,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import com.wangzan101.mika.ui.theme.accentTone
 import com.wangzan101.mika.ui.theme.SkinImage
+import com.wangzan101.mika.ui.theme.LogoImage
+import com.wangzan101.mika.ui.components.MikaLogo
 import com.wangzan101.mika.ui.components.SegmentedControl
 import com.wangzan101.mika.settings.SkinBlur
 import com.wangzan101.mika.settings.SkinSpec
@@ -94,6 +97,7 @@ fun PhoneOpsScreen(
     val check = Prerequisites.check(status, hasMainModel = true)
     var confirmUnpair by remember { mutableStateOf(false) }
     PageScaffold(stringResource(R.string.settings_phone_ops), onBack) {
+        PageIntro(stringResource(R.string.shike_intro_phone))
         GroupLabel(stringResource(R.string.settings_status))
         GroupCard {
             val (a11yText, a11yTone) = StatusCopy.accessibilityValue(status.accessibility)
@@ -281,6 +285,7 @@ fun DuringWorkScreen(
     var editingTokenBudget by remember { mutableStateOf(false) }
     var customTokenBudget by remember { mutableStateOf("") }
     PageScaffold(stringResource(R.string.settings_during_work), onBack) {
+        PageIntro(stringResource(R.string.shike_intro_work))
         GroupLabel(AutonomyCopy.GROUP)
         GroupCard {
             ListRow(null, AutonomyCopy.TITLE, AutonomyCopy.SUBTITLE, first = true, onClick = { onAutonomous(!autonomous) }) {
@@ -640,6 +645,18 @@ fun LanguageScreen(language: AppLanguage, onLanguage: (AppLanguage) -> Unit, onB
             if (!SkinImage.import(context, uri)) Toast.makeText(context, R.string.skin_failed, Toast.LENGTH_SHORT).show()
         }
     }
+    val logoVersion by remember(flags) { flags.logoVersionChanges() }.collectAsState(flags.logoVersion())
+    var editingLogo by remember { mutableStateOf(false) }
+    val pickLogo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) scope.launch {
+            editingLogo = true
+            try {
+                if (!LogoImage.import(context, uri)) Toast.makeText(context, R.string.shike_logo_failed, Toast.LENGTH_SHORT).show()
+            } finally {
+                editingLogo = false
+            }
+        }
+    }
     PageScaffold(stringResource(R.string.appearance_title), onBack) {
         // 语言和外观放在同一页:都是「界面长什么样」
         GroupLabel(stringResource(R.string.appearance_group))
@@ -678,6 +695,21 @@ fun LanguageScreen(language: AppLanguage, onLanguage: (AppLanguage) -> Unit, onB
                 onClick = { pickSkin.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
             )
             if (skin.active) SkinControls(skin, flags::setSkin, onClear = { SkinImage.clear(context) })
+        }
+        GroupLabel(stringResource(R.string.shike_logo_group))
+        GroupCard {
+            val custom = logoVersion != 0L
+            ListRow(
+                null, stringResource(if (custom) R.string.skin_change else R.string.skin_pick),
+                subtitle = stringResource(R.string.shike_logo_note), first = true,
+                onClick = if (editingLogo) null else ({
+                    pickLogo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                }),
+            ) { MikaLogo(36.dp) }
+            if (custom) ListRow(
+                null, stringResource(R.string.shike_logo_reset),
+                onClick = if (editingLogo) null else ({ scope.launch { LogoImage.clear(context) } }),
+            )
         }
         GroupLabel(stringResource(R.string.language_title))
         GroupCard {

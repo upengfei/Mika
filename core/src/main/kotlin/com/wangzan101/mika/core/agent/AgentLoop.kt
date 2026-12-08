@@ -64,6 +64,7 @@ import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.tool.ToolExecution
 import com.wangzan101.mika.core.tool.Verb
 import com.wangzan101.mika.core.uistate.interfaces
+import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.replay.RouteMatcher
 import com.wangzan101.mika.core.verify.Verifier
 import kotlin.coroutines.EmptyCoroutineContext
@@ -440,7 +441,7 @@ class AgentLoop(
         val explorationTarget = extensions.explorationTarget(task)
         val lookupGoal = explorationTarget != null && task.lineSequence().takeWhile { !it.startsWith("Test task id:") }
             .any { Regex("找|搜|查找|\\b(find|search|locate)\\b", RegexOption.IGNORE_CASE).containsMatchIn(it) }
-        val appSearch = explorationTarget?.let { ExplorationAppSearch.forTask(it, task) }
+        var appSearch = explorationTarget?.let { ExplorationAppSearch.forTask(it, task) }
         var searchRecoveryUsed = false
         var searchHintGiven = false
         val batchSpec = BatchRunner.spec(tools.batchable()).takeIf { flags.batchSteps && explorationTarget == null }
@@ -466,6 +467,13 @@ class AgentLoop(
         val guards = OperationGuards(maxSteps)
         val recorder = ActionRecorder(sink, clock, saveScreen = { id, png -> sink.media(id, png) })
         val exploration = explorationTarget?.let { ExplorationEvidence(it, task, tools, sink, recorder::nextShot, ::now) }
+        val webVision = if (exploration != null) {
+            (testVision ?: model.takeIf { it.capabilities.vision })?.let { ExplorationWebView(task, it, appSearch?.query) }
+        } else null
+        var webScreen: ScreenSnapshot? = null
+        var visualHandoff = false
+        var visualStep: Int? = null
+        var visionFrameRetries = 0
         val testReviewer = if (explorationTarget != null || extensions.fixedRegression(task)) {
             com.wangzan101.mika.core.verify.TestStepReviewer(tools, testVision, task)
         } else null
@@ -588,6 +596,11 @@ class AgentLoop(
         }
 
         if (fixedRegression) {
+            when (replay?.checkpointVerdict()) {
+                "fail" -> return TaskState.Failed("未达到步骤断言，请查看运行证据。", FailKind.Guard)
+                "cannot_verify" -> return TaskState.Failed("步骤断言无法判定，请查看运行证据。", FailKind.Environment,
+                    FailureCode.TestWindowUnverified)
+            }
             val reason = when {
                 replay?.stoppedAt() != null -> "固定回归在第 ${replay.stoppedAt()} 步中止，请查看运行证据。"
                 replay?.replayAttempted() == true -> "固定回归未完成验证，请查看运行证据。"
@@ -597,14 +610,97 @@ class AgentLoop(
         }
 
         for (step in 1..maxSteps) {
-            if (appendSteers(history, inbox)) appSearch?.cancel()
+            if (appendSteers(history, inbox)) {
+                appSearch?.cancel()
+                webVision?.reset()
+                webScreen = null
+                visualHandoff = true
+            }
             if (maxSteps != Int.MAX_VALUE) TurnPolicy.beforeStep(TurnSnapshot(step, maxSteps))?.let { history += ctx.notice(it.source, it.text) }
             appendRuntimeState(history, place, labels, step)
             _state.value = TaskState.Running(step, note, progress = progressState())
             refreshOffer()
-            val localCall = appSearch?.takeIf { it.active }?.let { search ->
+            var visualAct: ExplorationWebView.Decision.Act? = null
+            var visualFrame: ByteArray? = null
+            var visualCall: Part.ToolCall? = null
+            val visualScreen = webScreen
+            if (exploration != null && visualScreen != null) {
+                val region = webVision?.decisionRegion(visualScreen)
+                val started = now()
+                val visualInput = waitOrSteer {
+                    val current = if (webVision?.needsRegisteredInputScreen == true) tools.interfaces.actionSnapshot() else exploration.read()
+                    val frame = current?.takeIf(exploration::readable)?.let { exploration.capture(it) }
+                    val review = when {
+                        frame == null -> ExplorationWebView.Review(ExplorationWebView.Decision.Blocked("未取得目标 WebView 的当前截图。"))
+                        webVision == null -> ExplorationWebView.Review(ExplorationWebView.Decision.Blocked("当前任务没有可用的视觉模型。"))
+                        else -> webVision.inputFromTree(requireNotNull(current)) ?: webVision.decide(
+                            tools.modelImage(frame, null), current, note)
+                    }
+                    Triple(current, frame, review)
+                }
+                if (visualInput == null || appendSteers(history, inbox)) {
+                    webVision?.reset()
+                    webScreen = null
+                    visualHandoff = true
+                    continue
+                }
+                val (screen, frame, review) = visualInput
+                suspend fun visualFailure(reason: String): TaskState.Failed {
+                    val message = "WebView 视觉探索无法核实：$reason"
+                    exploration.issue(step, ExplorationIssueKind.CannotVerify, message, screen = screen,
+                        frame = frame, blocked = true)
+                    return TaskState.Failed(message, FailKind.GaveUp)
+                }
+                val checkStep = visualStep
+                val locationEvidence = (review.decision as? ExplorationWebView.Decision.Act)?.locationEvidence
+                val shot = if (review.previous != null || review.decision is ExplorationWebView.Decision.Verified ||
+                    locationEvidence != null
+                ) {
+                    frame?.let { recorder.saveEvidenceFrame(it) }
+                } else null
+                review.previous?.let { check ->
+                    emit(RunEvent.AssertionStep(now(), checkStep ?: step, "webview-check-$step",
+                        "核查 WebView 操作结果", check.verdict, Redactor.text(check.evidence),
+                        (now() - started).coerceAtLeast(0), shot, required = false))
+                    if (check.verdict != "pass" && review.decision !is ExplorationWebView.Decision.Blocked) {
+                        exploration.issue(step, ExplorationIssueKind.CannotVerify, check.evidence, screen = screen, frame = frame)
+                    }
+                }
+                when (val decision = review.decision) {
+                    is ExplorationWebView.Decision.Blocked -> return visualFailure(decision.reason)
+                    is ExplorationWebView.Decision.Verified -> {
+                        if (review.previous == null || region != null) {
+                            emit(RunEvent.AssertionStep(now(), step, "webview-result-$step", "核查 WebView 页面",
+                                "pass", Redactor.text(decision.evidence), (now() - started).coerceAtLeast(0), shot, required = false))
+                        }
+                        history += ctx.notice("exploration_vision",
+                            "最新 WebView 截图核查：${Redactor.text(decision.evidence)}。请依据这些现场结果继续测试或总结。")
+                        webVision?.reset()
+                        webScreen = null
+                        visualHandoff = true
+                    }
+                    is ExplorationWebView.Decision.Act -> {
+                        val toolName = tools.index.nameOf(decision.verb, "phone")?.takeIf { name -> specs.any { it.name == name } }
+                            ?: return visualFailure("当前无法执行视觉模型选择的操作。")
+                        locationEvidence?.let {
+                            if (webVision?.recoveringInput == true) {
+                                emit(RunEvent.AssertionStep(now(), checkStep ?: step, "webview-search-page-$step",
+                                    "确认已打开搜索页", "pass", "已在同一被测应用的新窗口确认搜索框。",
+                                    (now() - started).coerceAtLeast(0), shot, required = false))
+                            }
+                            emit(RunEvent.AssertionStep(now(), step, "webview-locate-$step", "定位 WebView 输入框",
+                                "pass", Redactor.text(it), (now() - started).coerceAtLeast(0), shot, required = false))
+                        }
+                        visualCall = Part.ToolCall("webview-vision-$step", toolName, decision.args.toString())
+                        visualAct = decision
+                        visualFrame = frame
+                    }
+                }
+            }
+            val searchCall = appSearch?.takeIf { visualCall == null && it.active }?.let { search ->
                 suspend fun searchScreen() =
                     if (search.requiresRegisteredScreen) tools.interfaces.actionSnapshot() else exploration?.read()
+                val started = now()
                 val registered = waitOrSteer {
                     var screen = searchScreen()
                     // Use the same registered screen for the readiness check and the next action.
@@ -625,11 +721,16 @@ class AgentLoop(
                     reportSearchFailure(step, failure, screen)?.let { return it }
                 }
                 search.openedNotice()?.let { notice ->
+                    val shot = screen?.let { exploration?.capture(it) }?.let { recorder.saveEvidenceFrame(it) }
+                    emit(RunEvent.AssertionStep(now(), step - 1, "native-search-opened-$step", "核查应用已打开",
+                        "pass", "点击「${Redactor.text(search.query)}」后已离开搜索页并进入应用页面。",
+                        (now() - started).coerceAtLeast(0), shot, required = false))
                     emit(RunEvent.State(now(), "exploration_search_opened", Redactor.text(notice)))
                     history += ctx.notice("exploration_search", notice)
                 }
                 call
             }
+            val localCall = visualCall ?: searchCall
             var asked = now()
             val routed = try {
                 if (localCall != null) ModelReply(listOf(localCall), StopReason.ToolUse, null) to model
@@ -659,7 +760,7 @@ class AgentLoop(
                 }
             }
             val rawText = reply.parts.filterIsInstance<Part.Text>().joinToString("") { it.text }.trim()
-            val text = if (localCall == null) progressText(rawText) else "应用内搜索"
+            val text = visualAct?.description ?: if (localCall == null) progressText(rawText) else "应用内搜索"
             val cleanParts = cleanReplyParts(reply.parts, text)
             history += Message(Role.Assistant, cleanParts, Author.Mika).also {
                 if (localCall == null) caller.noteReply(it, used, reply.usage)
@@ -751,7 +852,13 @@ class AgentLoop(
             // 回答之后又做了别的:那个回答算有了下文
             answered = null
 
-            val first = calls.first()
+            val proposedCall = calls.first()
+            val verb = tools.verb(proposedCall.name)
+            val proposedArgs = parseArgs(proposedCall.argsJson)
+            val args = if (localCall == null && verb == Verb.Tap) {
+                exploration?.normalizeTapTarget(proposedCall.name, proposedArgs) ?: proposedArgs
+            } else proposedArgs
+            val first = if (args == proposedArgs) proposedCall else proposedCall.copy(argsJson = args.toString())
             trace?.toolStarted(step, first.name, first.id, now())
             val skipped = calls.drop(1).map {
                 Part.ToolResult(it.id, buildJsonObject {
@@ -760,8 +867,6 @@ class AgentLoop(
                     put("message", Feedback["parallel_call_skipped"])
                 }.toString(), isError = true)
             }
-            val args = parseArgs(first.argsJson)
-            val verb = tools.verb(first.name)
             val beforeScreen = exploration?.takeIf {
                 verb !in setOf(Verb.LaunchApp, Verb.EndNotDone, Verb.AskUser, Verb.Wait, Verb.HandToUser, Verb.RequestConfirmation)
             }?.read()
@@ -855,8 +960,11 @@ class AgentLoop(
                 override suspend fun approve(request: ConfirmationRequest): ToolExecution =
                     user.confirm(Outcome.Confirm(request, request.app), step, running)
             }
-            val origin = if (localCall == null) Origin.Model(step)
-            else Origin.ExplorationSearch(step, locatedSearchEntry = appSearch?.tappingLocatedEntry == true)
+            val origin = when {
+                visualFrame != null -> Origin.ExplorationVision(step, visualFrame)
+                searchCall != null -> Origin.ExplorationSearch(step, locatedSearchEntry = appSearch?.tappingLocatedEntry == true)
+                else -> Origin.Model(step)
+            }
             val action = try {
                 if (exploration != null && tools.writesScreen(first.name) && verb != Verb.LaunchApp) {
                     exploration.whileActing(step) { executor.run(first, origin, followUp) }
@@ -880,11 +988,12 @@ class AgentLoop(
                         return StopRules.guard(it)
                     }
                     if (localCall != null) {
-                        if (action.code == "target_unresolved" && appSearch?.onUnresolvedTarget() == true) {
+                        val search = appSearch
+                        if (action.code == "target_unresolved" && search?.onUnresolvedTarget() == true) {
                             followUp.refused(action.content)
                             recorder.result(step, first.name, verb, action.content, args, null, null, 0,
                                 origin.policy.source, first.id)
-                            appSearch.takeFailure()?.let { reportSearchFailure(step, it, exploration?.read()) }
+                            search.takeFailure()?.let { reportSearchFailure(step, it, exploration?.read()) }
                             continue
                         }
                         val reason = "应用内搜索操作未通过窗口或操作核查（${action.code}）。"
@@ -927,7 +1036,55 @@ class AgentLoop(
                             it.startsWith("搜索") || it.startsWith("查找") || it.startsWith("search", ignoreCase = true)
                         })
                 }
-                if (localCall != null) {
+                if (visualAct != null) {
+                    val error = (exec.content["error"] as? JsonPrimitive)?.contentOrNull
+                    if (error == com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE) {
+                        webVision?.reset()
+                        webScreen = null
+                        continue
+                    }
+                    if (error == "vision_frame_changed" && visionFrameRetries++ == 0) {
+                        webScreen = observedScreen
+                        continue
+                    }
+                    visionFrameRetries = 0
+                    webVision?.record(visualAct, exec.content)
+                    visualStep = step
+                    webScreen = observedScreen ?: return TaskState.Failed("无法核实 WebView 操作后的页面。", FailKind.Environment)
+                    val nativeSearch = if (lookupGoal && exploration.readable(observedScreen)) {
+                        webVision?.confirmedSearchInput(visualAct, exec.content)?.let {
+                            ExplorationAppSearch.fromNativeResults(observedScreen, it)
+                        }
+                    } else null
+                    if (nativeSearch != null) {
+                        appSearch = nativeSearch
+                        webVision?.reset()
+                        webScreen = null
+                        visualHandoff = true
+                        val shot = ran.shotId ?: exploration.capture(observedScreen)?.let { recorder.saveEvidenceFrame(it) }
+                        emit(RunEvent.AssertionStep(now(), step, "native-search-input-$step", "核查应用搜索结果",
+                            "pass", "搜索框文字已读回，应用列表显示唯一同名结果。", 0, shot, required = false))
+                    } else if (exploration.readable(observedScreen) &&
+                        webVision?.followSearchWindow(visualAct, exec.content, beforeScreen, observedScreen, lookupGoal) == true
+                    ) {
+                        if (webVision.recoveringInput) {
+                            emit(RunEvent.State(now(), "exploration_search_input_recovery", "点击后切换了窗口，搜索词未发送，将重新定位。"))
+                        } else {
+                            emit(RunEvent.State(now(), "exploration_search_window_opened", "点击搜索入口后切换到新窗口"))
+                        }
+                    }
+                    recoverSearch = true
+                } else if (searchCall == null && !isError && (!visualHandoff || tools.writesScreen(first.name)) && observedScreen != null &&
+                    exploration.readable(observedScreen) && ExplorationWebView.region(observedScreen) != null
+                ) {
+                    webVision?.reset()
+                    webScreen = observedScreen
+                    visualHandoff = false
+                    appSearch?.cancel()
+                    newData.startRecovery()
+                    recoverSearch = true
+                    emit(RunEvent.State(now(), "exploration_vision_started", "WebView 控件树缺少可操作目标，改用截图定位"))
+                } else if (searchCall != null) {
                     if ((exec.content["error"] as? JsonPrimitive)?.contentOrNull == com.wangzan101.mika.core.run.SKIPPED_FOR_NEW_MESSAGE) {
                         appSearch?.cancel()
                         continue

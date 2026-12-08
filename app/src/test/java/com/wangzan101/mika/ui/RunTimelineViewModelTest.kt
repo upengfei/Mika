@@ -60,6 +60,40 @@ class RunTimelineViewModelTest {
         assertFalse("别的任务在跑不算这一次", other.header.running)
     }
 
+    @Test fun batchShowsEachOperationAndItsOwnWindowCheck() {
+        val id = run("测试登录和拖动") {
+            event(RunEvent.ActionDispatched(clock + 100, 1, "phone_tap", "tap", 100))
+            event(RunEvent.ToolResult(clock + 200, 1, "phone_tap", """{"ok":true}""", true, null, 200, source = "batch", callId = "tap"))
+            event(RunEvent.ActionVerification(clock + 200, 1, "tap", 100))
+            event(RunEvent.ActionDispatched(clock + 300, 1, "phone_swipe", "drag", 100))
+            event(RunEvent.ToolResult(clock + 30_300, 1, "phone_swipe", """{"ok":true,"executed":true}""",
+                null, null, 100, source = "batch", callId = "drag"))
+            event(RunEvent.ActionVerification(clock + 30_300, 1, "drag", 30_000, "app_access_test_target_timeout"))
+            event(RunEvent.ToolResult(clock + 30_300, 1, "do_steps", """{"ok":false}""", null, null, 30_300, callId = "batch"))
+        }
+        val step = ready(id).steps.single()
+        assertEquals(2, step.operations.size)
+        assertEquals(listOf("已发送", "已发送"), step.operations.map { it.result })
+        assertEquals(listOf(100L, 100L), step.operations.map { it.durationMs })
+        assertNull(step.operations.first().check?.error)
+        assertEquals(30_000L, step.operations.last().check?.durationMs)
+        assertNull(step.result)
+    }
+
+    @Test fun olderClickRecordSeparatesWindowErrorWithoutInventingTiming() {
+        val id = run("测试登录") {
+            event(RunEvent.ToolResult(clock, 7, "phone_tap",
+                """{"ok":false,"executed":true,"error":"app_access_test_tap_unverified","verificationError":"app_access_test_target_timeout"}""",
+                null, 18, 31_384, callId = "login"))
+        }
+        val step = ready(id).steps.single()
+        val op = step.operations.single()
+        assertEquals("已发送", op.result)
+        assertNull(op.durationMs)
+        assertEquals("app_access_test_target_timeout", op.check?.error)
+        assertEquals(18, op.check?.beforeScreenshotId)
+    }
+
     @Test fun labelsOnlyTheDisplayedBeforeActionScreenshot() {
         val back = RunEvent.ToolResult(1, 1, "phone_back", """{"ok":true}""", null, 34, callId = "back")
         val check = RunEvent.ActionVerification(2, 1, "back", 31_705, "app_access_test_target_timeout", 34)

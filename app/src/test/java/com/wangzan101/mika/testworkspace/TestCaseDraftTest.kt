@@ -6,6 +6,19 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class TestCaseDraftTest {
+    @Test fun explicitNaturalLanguageExpectationBindsToItsMatchingAction() {
+        val steps = listOf(
+            com.wangzan101.mika.core.automation.TestStepSpec("open", "打开应用",
+                com.wangzan101.mika.core.automation.TestUiAction.Open),
+            com.wangzan101.mika.core.automation.TestStepSpec("login", "点击 登录",
+                com.wangzan101.mika.core.automation.TestUiAction.Tap),
+        )
+        val proposed = TestCaseDraft.suggestedAssertions("点击「登录」后应进入「工作台」。", steps).single()
+        assertEquals("工作台", proposed.expectedText)
+        assertEquals("login", proposed.afterStepId)
+        assertEquals(emptyList<Any>(), TestCaseDraft.suggestedAssertions("点击「返回」后应出现「工作台」。", steps))
+    }
+
     @Test
     fun capturesOnlySuccessfulUiActionsAndUsesSafeCaseId() {
         val activities = listOf(

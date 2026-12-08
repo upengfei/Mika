@@ -426,7 +426,7 @@ class WebTab(
     }
 
     /** 打开网址并等主文档加载完;超时、主文档出错或 HTTP 4xx/5xx 返回 false。只接受 http/https 网址。 */
-    suspend fun load(url: String, timeoutMs: Long = 20_000): Boolean = withContext(Dispatchers.Main) {
+    suspend fun load(url: String, timeoutMs: Long = 20_000, bypassCache: Boolean = false): Boolean = withContext(Dispatchers.Main) {
         if (crashed) return@withContext false
         WebUrlPolicy.checkNavigable(url)?.let {
             Log.w(TAG, "refused to load a non-web address on tab $id: $it")
@@ -444,7 +444,8 @@ class WebTab(
         val done = CompletableDeferred<Boolean>()
         pending = done
         loading = true
-        view.loadUrl(url)
+        if (bypassCache) view.settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+        view.loadUrl(url, mapOf("Cache-Control" to "max-age=0"))
         val ok = withTimeoutOrNull(timeoutMs) { done.await() }
         lastLoadFinished = ok != null
         if (ok == null) {

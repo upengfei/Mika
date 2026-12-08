@@ -33,6 +33,8 @@
     <string name="task_test_target_unverified" translatable="false">无法确认目标应用</string>
     <string name="mp_timeline_show_before_screen" translatable="false">查看操作前截图</string>
     <string name="mp_timeline_hide_before_screen" translatable="false">收起操作前截图</string>
+    <string name="mp_step_assertion_result" translatable="false">断言 · %1$s · %2$s · %3$s</string>
+    <string name="mp_operation_sent" translatable="false">已发送</string>
     <string name="task_test_tap_unverified" translatable="false">点击已发送，后续结果未核实</string>
     <string name="task_test_target_changed" translatable="false">检测到其他应用窗口（%1$s），测试已停止。</string>
     <string name="mp_home_view_report" translatable="false">查看报告</string>

@@ -1,6 +1,8 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.ui.components.FoldContent
 import com.wangzan101.mika.R
+import com.wangzan101.mika.testworkspace.TestReportCopy
 import com.wangzan101.mika.i18n.trPlural
 import androidx.compose.ui.res.stringResource
 import android.content.ActivityNotFoundException
@@ -19,6 +21,8 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -28,18 +32,24 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,6 +61,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.ui.components.EmptyNote
 import com.wangzan101.mika.ui.components.GroupCard
 import com.wangzan101.mika.ui.components.GroupLabel
@@ -64,6 +77,7 @@ import com.wangzan101.mika.ui.components.TileTone
 import com.wangzan101.mika.ui.components.TopBar
 import com.wangzan101.mika.ui.components.ValueTone
 import com.wangzan101.mika.ui.theme.MikaIcons
+import com.wangzan101.mika.ui.theme.MikaRadius
 import com.wangzan101.mika.ui.theme.MikaTheme
 import com.wangzan101.mika.ui.theme.MikaType
 import kotlinx.coroutines.Dispatchers
@@ -81,7 +95,7 @@ private const val LIVE_REFRESH_MS = 1_000L
 @Composable
 fun RunTimelineScreen(vm: RunTimelineViewModel, onBack: () -> Unit) {
     BackHandler(onBack = onBack)
-    // 还在跑就每秒再读一次运行记录(不自动滚到底:用户翻到哪就停在哪)
+    // 还在跑就每秒再读一次运行记录。
     val ui by produceState<TimelineUi>(TimelineUi.Loading, vm) {
         while (true) {
             val next = withContext(Dispatchers.IO) { vm.load() }
@@ -93,6 +107,8 @@ fun RunTimelineScreen(vm: RunTimelineViewModel, onBack: () -> Unit) {
     val bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val runs = (context.applicationContext as? MikaApp)?.taskState?.runs?.collectAsStateWithLifecycle()?.value
+    val live = runs?.firstOrNull { it.runId.value == vm.runId }?.state?.collectAsStateWithLifecycle()?.value
     val saveLog = rememberLauncherForActivityResult(CreateDocument("application/x-ndjson")) { uri ->
         if (uri != null) scope.launch {
             val saved = withContext(Dispatchers.IO) {
@@ -111,35 +127,86 @@ fun RunTimelineScreen(vm: RunTimelineViewModel, onBack: () -> Unit) {
             when (val u = ui) {
                 TimelineUi.Loading -> Unit
                 TimelineUi.Expired -> EmptyNote(TimelineUi.EXPIRED_TEXT, Modifier.padding(top = 80.dp))
-                is TimelineUi.Ready -> LazyColumn(
-                    Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottom + 16.dp),
-                ) {
-                    item("header") {
-                        HeaderGroup(u.header, u.steps.size) {
-                            try {
-                                saveLog.launch("mika-usage-${vm.runId}.jsonl")
-                            } catch (_: ActivityNotFoundException) {
-                                Toast.makeText(context, R.string.timeline_export_failed, Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                    item("trace") { RunTraceSection(vm.runId) }
-                    if (u.steps.isNotEmpty()) {
-                        item("label") { GroupLabel(trPlural(R.plurals.timeline_total_steps, u.steps.size)) }
-                        item("steps") {
-                            GroupCard {
-                                Column(Modifier.padding(start = 16.dp)) {
-                                    u.steps.forEachIndexed { i, s ->
-                                        TimelineRow(s, first = i == 0, last = i == u.steps.lastIndex, vm)
-                                    }
-                                }
-                            }
+                is TimelineUi.Ready -> key(vm.runId) {
+                    TimelineEntries(u, live, bottom, vm) {
+                        try {
+                            saveLog.launch("mika-usage-${vm.runId}.jsonl")
+                        } catch (_: ActivityNotFoundException) {
+                            Toast.makeText(context, R.string.timeline_export_failed, Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TimelineEntries(
+    ui: TimelineUi.Ready,
+    live: TaskState?,
+    bottom: androidx.compose.ui.unit.Dp,
+    vm: RunTimelineViewModel,
+    onExport: () -> Unit,
+) {
+    val list = rememberLazyListState()
+    var followLatest by rememberSaveable { mutableStateOf(ui.header.running) }
+    // 头部和追踪各占一行，有步骤时加一个小标题，最后一行是滚动锚点。
+    val endIndex = 2 + ui.steps.size + if (ui.steps.isEmpty()) 0 else 1
+    LaunchedEffect(list) {
+        var wasScrolling = false
+        snapshotFlow { list.isScrollInProgress to list.canScrollForward }.collect { (scrolling, canScrollForward) ->
+            if (scrolling) followLatest = false
+            if (!scrolling && wasScrolling) followLatest = !canScrollForward
+            wasScrolling = scrolling
+        }
+    }
+    LaunchedEffect(ui.steps.lastOrNull(), endIndex, followLatest) {
+        if (followLatest && ui.steps.isNotEmpty() && !list.isScrollInProgress) {
+            list.requestScrollToItem(endIndex)
+        }
+    }
+
+    if (ui.header.running || (ui.steps.isNotEmpty() && list.canScrollForward && !followLatest)) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                if (ui.header.running) RunLiveStatus(live)
+            }
+            if (ui.steps.isNotEmpty() && !followLatest && list.canScrollForward) {
+                TextButton(onClick = {
+                    list.requestScrollToItem(endIndex)
+                    followLatest = true
+                }) {
+                    Text(stringResource(R.string.mp_timeline_latest))
+                }
+            }
+        }
+    }
+
+    LazyColumn(
+        Modifier.fillMaxSize(),
+        state = list,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = bottom + 16.dp),
+    ) {
+        item("header") { HeaderGroup(ui.header, ui.steps.size, onExport) }
+        item("trace") { RunTraceSection(vm.runId) }
+        if (ui.steps.isNotEmpty()) {
+            item("label") { GroupLabel(trPlural(R.plurals.timeline_total_steps, ui.steps.size)) }
+            itemsIndexed(ui.steps, key = { _, step -> step.step }) { index, step ->
+                val first = index == 0
+                val last = index == ui.steps.lastIndex
+                val top = if (first) MikaRadius.Card else 0.dp
+                val bottomCorner = if (last) MikaRadius.Card else 0.dp
+                val shape = RoundedCornerShape(top, top, bottomCorner, bottomCorner)
+                Box(Modifier.fillMaxWidth().clip(shape).background(MikaTheme.colors.surface).padding(start = 16.dp)) {
+                    TimelineRow(step, first, last, vm)
+                }
+            }
+        }
+        item("latest") { Spacer(Modifier.height(1.dp)) }
     }
 }
 
@@ -247,7 +314,7 @@ private fun TimelineRow(s: TimelineStep, first: Boolean, last: Boolean, vm: RunT
     val failed = s.result?.startsWith(stringResource(R.string.result_error_prefix)) == true
     StepItem(
         if (failed) StepState.Failed else StepState.Done, first, last,
-        Modifier.then(if (shot != null) Modifier.clickable { open = !open } else Modifier),
+        Modifier.then(if (shot != null && s.visualChecks.isEmpty()) Modifier.clickable { open = !open } else Modifier),
         dotY = 20.dp,
     ) {
         Column(Modifier.fillMaxWidth().padding(end = 16.dp, top = 11.dp, bottom = 11.dp)) {
@@ -274,7 +341,7 @@ private fun TimelineRow(s: TimelineStep, first: Boolean, last: Boolean, vm: RunT
             if (s.said.isNotEmpty()) {
                 MarkdownText(s.said, MikaType.Caption.copy(color = c.ink2), Modifier.padding(top = 3.dp))
             }
-            s.activities.forEach { a ->
+            s.activities.filter { s.operations.isEmpty() || it.kind == "observe" }.forEach { a ->
                 val action = if (a.count > 1) trPlural(R.plurals.timeline_viewed_times, a.count) else a.label
                 // 和对话里点开一步用的是同一份说法(错误码只对开发有意义,给人看的是没成功)
                 val effect = ChatCopy.effectLabel(a.effect)
@@ -283,12 +350,44 @@ private fun TimelineRow(s: TimelineStep, first: Boolean, last: Boolean, vm: RunT
                     Modifier.padding(top = 3.dp), style = MikaType.Caption, color = c.ink2,
                 )
             }
+            s.operations.forEach { operation ->
+                Text(
+                    listOfNotNull(operation.label, operation.result,
+                        operation.durationMs?.let(RunTimelineViewModel::shortDuration)).joinToString(" · "),
+                    Modifier.padding(top = 4.dp), style = MikaType.Caption, color = c.ink,
+                )
+                operation.check?.let { check ->
+                    Text(
+                        listOfNotNull(TestReportCopy.windowCheck(check),
+                            check.durationMs?.let(RunTimelineViewModel::shortDuration)).joinToString(" · "),
+                        Modifier.padding(start = 12.dp, top = 2.dp), style = MikaType.Caption,
+                        color = if (check.error == null) c.ink3 else c.warn,
+                    )
+                }
+            }
+            s.assertions.forEach { assertion ->
+                Text(stringResource(R.string.mp_step_assertion_result, assertion.description,
+                    TestReportCopy.status(assertion.verdict), RunTimelineViewModel.shortDuration(assertion.durationMs)),
+                    Modifier.padding(top = 5.dp), style = MikaType.Caption,
+                    color = if (assertion.verdict == "pass") c.ok else c.warn)
+                TimelineEvidence(assertion.screenshotId, "核查时截图", vm, s.step)
+                assertion.screenshotNote?.let { Text(it, style = MikaType.Caption, color = c.ink3) }
+            }
+            s.visualChecks.forEach { review ->
+                key(review.callId) {
+                    Text("${review.description} · ${TestReportCopy.stepReview(review)}",
+                        Modifier.padding(top = 5.dp), style = MikaType.Caption,
+                        color = if (review.flagged) c.warn else c.ink2)
+                    TimelineEvidence(review.screenshotId, "步骤截图", vm, s.step)
+                    if (review.flagged) TimelineEvidence(review.beforeScreenshotId, "操作前截图", vm, s.step)
+                }
+            }
             if (s.tags.isNotEmpty()) {
                 FlowRow(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     s.tags.forEach { TagChip(it) }
                 }
             }
-            if (shot != null) {
+            if (shot != null && s.visualChecks.isEmpty()) {
                 val toggleLabel = if (s.screenshotBeforeAction) {
                     if (open) R.string.mp_timeline_hide_before_screen else R.string.mp_timeline_show_before_screen
                 } else if (open) R.string.timeline_hide_screen else R.string.timeline_show_screen
@@ -296,10 +395,20 @@ private fun TimelineRow(s: TimelineStep, first: Boolean, last: Boolean, vm: RunT
                     stringResource(toggleLabel), Modifier.padding(top = 6.dp),
                     style = MikaType.Label, color = c.accent,
                 )
-                if (open) Shot(vm, shot, s.step)
+                FoldContent(open) { Shot(vm, shot, s.step) }
             }
         }
     }
+}
+
+@Composable
+private fun TimelineEvidence(id: Int?, label: String, vm: RunTimelineViewModel, step: Int) {
+    if (id == null) return
+    var open by rememberSaveable(id) { mutableStateOf(false) }
+    Text(if (open) "收起$label" else "查看$label",
+        Modifier.clickable { open = !open }.padding(vertical = 4.dp),
+        style = MikaType.Label, color = MikaTheme.colors.accent)
+    FoldContent(open) { Shot(vm, id, step) }
 }
 
 @Composable

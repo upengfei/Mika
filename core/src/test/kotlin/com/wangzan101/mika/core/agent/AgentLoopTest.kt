@@ -924,6 +924,245 @@ class AgentLoopTest {
         assertTrue(vision.requests[2].flatMap { it.parts }.filterIsInstance<Part.Text>().any { "正下方" in it.text })
     }
 
+    @Test fun explorationDrivesAWebViewWithHiddenNodesFromScreenshots() = runTest {
+        val screen = WebViewSearchScreen(someVisibleControls = true)
+        val trace = mutableListOf<RunEvent>()
+        val model = FakeModel(tools(call("phone_observe")), finish("已打开审批-新"))
+        val visual = FakeModel(
+            finish("""{"action":"type","target":"搜索应用","text":"审批-新","x":500,"y":100,"inputLocated":true,"evidence":"顶部有搜索应用"}"""),
+            finish("""{"action":"tap","target":"审批-新","matchCount":1,"x":500,"y":300,"evidence":"输入框显示审批-新，列表有唯一同名结果","previous":{"status":"matched","evidence":"搜索词及唯一匹配结果已显示"}}"""),
+            finish("""{"action":"verify","evidence":"审批-新待办页已打开","previous":{"status":"matched","evidence":"页面标题变为审批-新"}}"""),
+        )
+        val end = webViewSearchLoop(screen, model, visual, trace).run("找到「审批-新」并打开")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("type:540,240:审批-新", "tap:540,720"), screen.actions)
+        assertEquals(3, visual.requests.size)
+        assertTrue(visual.requests.all { messages -> messages.flatMap { it.parts }.any { it is Part.Image } })
+        assertEquals(listOf("phone_type_text", "phone_tap"), trace.filterIsInstance<RunEvent.ToolResult>()
+            .filter { it.source == "exploration_vision" }.map { it.tool })
+        assertEquals(2, trace.filterIsInstance<RunEvent.AssertionStep>()
+            .count { it.id.startsWith("webview-check") && it.verdict == "pass" && it.screenshotId != null })
+        val located = trace.filterIsInstance<RunEvent.AssertionStep>().single { it.id.startsWith("webview-locate") }
+        val input = trace.filterIsInstance<RunEvent.ToolResult>().single { it.tool == "phone_type_text" }
+        val checked = trace.filterIsInstance<RunEvent.AssertionStep>().first { it.id.startsWith("webview-check") }
+        assertEquals(input.step, located.afterStep)
+        assertEquals(input.step, checked.afterStep)
+        assertTrue(located.screenshotId != null && trace.indexOf(located) < trace.indexOf(input))
+        assertTrue(trace.indexOf(checked) > trace.indexOf(input))
+        assertFalse(trace.filterIsInstance<RunEvent.ToolResult>().any { it.tool in setOf("phone_list_elements", "phone_find_visually") })
+    }
+
+    @Test fun explorationRecordsAScreenshotWhenVisualInputLocationCannotBeVerified() = runTest {
+        val screen = WebViewSearchScreen()
+        val trace = mutableListOf<RunEvent>()
+        val visual = FakeModel(
+            finish("""{"action":"type","target":"搜索应用","text":"审批-新","x":500,"y":100,"inputLocated":false,"evidence":"无法确认顶部是哪一个框"}"""),
+        )
+        val end = webViewSearchLoop(screen, FakeModel(tools(call("phone_observe"))), visual, trace)
+            .run("找到「审批-新」并打开")
+
+        assertTrue(end is TaskState.Failed)
+        assertTrue(screen.actions.isEmpty())
+        assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any { it.blocked && it.screenshotId != null })
+    }
+
+    @Test fun explorationContinuesSearchWhenCoordinateInputOpensANewWindowWithoutTyping() = runTest {
+        val screen = WebViewSearchScreen(someVisibleControls = true, opensSearchWindow = true)
+        val trace = mutableListOf<RunEvent>()
+        val main = FakeModel(tools(call("phone_observe")), finish("已打开微邮"))
+        val visual = FakeModel(
+            finish("""{"action":"type","target":"搜索应用","x":500,"y":100,"text":"微邮","inputLocated":true,"evidence":"顶部有搜索应用"}"""),
+            finish("""{"action":"tap","target":"微邮","matchCount":1,"x":500,"y":300,"evidence":"唯一同名结果","previous":{"status":"matched","evidence":"输入框显示微邮"}}"""),
+            finish("""{"action":"verify","evidence":"待办页已打开","previous":{"status":"matched","evidence":"搜索页已关闭"}}"""),
+        )
+        val end = webViewSearchLoop(screen, main, visual, trace).run("在工作台找到微邮，打开并核查")
+
+        assertTrue(end.toString(), end is TaskState.Succeeded)
+        assertEquals(listOf("open-search", "type:@e8:微邮", "tap:540,720"), screen.actions)
+        assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any { it.description == "确认已打开搜索页" && it.screenshotId != null })
+    }
+
+    @Test fun explorationAcceptsMatchingTapDescriptionAndReferenceOnly() = runTest {
+        for (description in listOf("取消", "提交")) {
+            val screen = ScriptedScreen(listOf(
+                Screen("com.example.target", listOf(button("@e4", "取消"), button("@e5", "提交", y = 700))),
+                Screen("com.example.target", listOf(label("@e9", "搜索已关闭"))),
+            ))
+            val trace = mutableListOf<RunEvent>()
+            val model = FakeModel(tools(call("phone_observe")), tools(call("phone_tap",
+                """{"element":"$description","reason":"退出当前搜索","ref":"@e4","snapshotId":"s1"}""")), finish())
+            explorationSearchLoop(screen, model, trace).run("关闭当前搜索页")
+
+            val tap = trace.filterIsInstance<RunEvent.ToolResult>().single { it.tool == "phone_tap" }
+            val result = Json.parseToJsonElement(tap.resultJson).jsonObject
+            if (description == "取消") {
+                assertEquals(listOf("tap @e4 s1"), screen.calls)
+                assertEquals("true", result.s("ok"))
+            } else {
+                assertTrue(screen.calls.isEmpty())
+                assertEquals("invalid_arguments", result.s("error"))
+            }
+        }
+    }
+
+    @Test fun explorationOpensUniqueNativeSearchResultWithoutAnotherVisionRequest() = runTest {
+        val locate = finish("""{"action":"type","target":"搜索应用","x":500,"y":100,"text":"微邮","inputLocated":true,"evidence":"顶部有搜索应用"}""")
+        for (inputNotSent in listOf(false, true)) {
+            val screen = WebViewSearchScreen(opensSearchWindow = true, nativeResults = true, inputNotSent = inputNotSent)
+            val trace = mutableListOf<RunEvent>()
+            val visual = FakeModel(locate, finish("""{"action":"blocked","evidence":"视觉服务未核实搜索结果"}"""))
+            val main = FakeModel(tools(call("phone_observe")), finish("已打开微邮"))
+            val end = webViewSearchLoop(screen, main, visual, trace).run("在工作台找到微邮，打开并核查")
+
+            assertTrue(end.toString(), end is TaskState.Succeeded)
+            val input = if (inputNotSent) listOf("open-search", "type:@e8:微邮") else listOf("type:540,240:微邮")
+            assertEquals(input + "tap:@e10", screen.actions)
+            assertEquals(1, visual.requests.size)
+            assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any {
+                it.description == "核查应用搜索结果" && it.verdict == "pass" && it.screenshotId != null
+            })
+            assertTrue(trace.filterIsInstance<RunEvent.State>().any { it.name == "exploration_search_opened" })
+        }
+    }
+
+    @Test fun explorationFollowsAVisualTapIntoTheNativeSearchWindow() = runTest {
+        for (hasKnownQuery in listOf(false, true)) {
+            val screen = WebViewSearchScreen(opensSearchWindow = true, nativeResults = true)
+            val trace = mutableListOf<RunEvent>()
+            val visual = FakeModel(
+                finish("""{"action":"tap","target":"页面顶部的输入区域","x":500,"y":100,"evidence":"顶部有搜索应用"}"""),
+                finish("""{"action":"type","target":"页面顶部的搜索输入框","x":420,"y":60,"text":"微邮","inputLocated":true,"evidence":"新搜索页的搜索框为空","previous":{"status":"matched","evidence":"搜索页已打开"}}"""),
+            )
+            val goal = if (hasKnownQuery) "点击搜索应用，然后搜索「微邮」并打开" else "点击搜索应用，输入「微邮」并打开同名结果"
+            val main = FakeModel(tools(call("phone_observe")), finish("已打开微邮"))
+            val end = webViewSearchLoop(screen, main, visual, trace).run(goal)
+
+            assertTrue(end.toString(), end is TaskState.Succeeded)
+            assertEquals(listOf("tap:540,240", "type:@e8:微邮", "tap:@e10"), screen.actions)
+            assertEquals(if (hasKnownQuery) 1 else 2, visual.requests.size)
+            assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any {
+                it.description == "核查应用已打开" && it.verdict == "pass" && it.screenshotId != null
+            })
+            assertTrue(trace.filterIsInstance<RunEvent.AssertionStep>().any {
+                it.description == "核查 WebView 操作结果" && it.verdict == "pass" && it.screenshotId != null
+            })
+        }
+    }
+
+    @Test fun explorationUsesAFreshScreenshotForAnUnexposedSearchFieldAndStopsAfterTheRetry() = runTest {
+        val screen = WebViewSearchScreen(someVisibleControls = true, opensSearchWindow = true, exposesSearchField = false)
+        val trace = mutableListOf<RunEvent>()
+        val locate = finish("""{"action":"type","target":"搜索应用","x":500,"y":100,"text":"审批-新","inputLocated":true,"evidence":"顶部有搜索应用"}""")
+        val relocate = finish("""{"action":"type","target":"应用","x":420,"y":60,"text":"审批-新","inputLocated":true,"searchPage":true,"emptyField":true,"evidence":"新搜索页的搜索框为空"}""")
+        val main = FakeModel(tools(call("phone_observe")))
+        val end = webViewSearchLoop(screen, main, FakeModel(locate, relocate, relocate), trace).run("找到「审批-新」并打开")
+
+        assertTrue(end is TaskState.Failed)
+        assertEquals(listOf("open-search", "type:454,144:审批-新"), screen.actions)
+        assertEquals(2, trace.filterIsInstance<RunEvent.ToolResult>().count { it.tool == "phone_type_text" })
+        assertTrue(trace.filterIsInstance<RunEvent.ExplorationIssue>().any { it.blocked && it.screenshotId != null })
+    }
+
+    private fun webViewSearchLoop(screen: ScreenPort, main: FakeModel, visual: FakeModel, trace: MutableList<RunEvent>): AgentLoop {
+        val reviewer = object : ChatModel by visual {
+            override suspend fun complete(system: String, messages: List<Message>, tools: List<ToolSpec>): ModelReply =
+                if ("webViewBounds" in system) visual.complete(system, messages, tools)
+                else finish("""{"status":"clear","detail":"截图可读"}""")
+        }
+        return AgentLoop(main, toolDispatcher(screen), "BASE", testVision = reviewer, sink = object : RunSink {
+            override fun event(e: RunEvent) { trace += e }
+            override fun evidence(mediaId: Int, png: ByteArray) = png.isNotEmpty()
+        }, extensions = object : RunExtensions {
+            override fun explorationTarget(task: String) = "com.example.target"
+        })
+    }
+
+    private class WebViewSearchScreen(
+        private val someVisibleControls: Boolean = false,
+        private val opensSearchWindow: Boolean = false,
+        private val exposesSearchField: Boolean = true,
+        private val nativeResults: Boolean = false,
+        private val inputNotSent: Boolean = true,
+    ) : ScreenPort by FakeScreen() {
+        val actions = mutableListOf<String>()
+        private var stage = 0
+        private var snapshots = 0
+        private var searchWindow = false
+        private var searchText = ""
+
+        private fun view(id: String): ScreenSnapshot {
+            if (searchWindow && stage < 2) {
+                val field = com.wangzan101.mika.core.testing.field("@e8", "应用", y = 50)
+                    .copy(focused = true, name = searchText.ifEmpty { "应用" }, hint = stage == 0,
+                        resourceId = "app_list_search")
+                val section = label("@e9", if (nativeResults && stage == 1) "应用" else "搜索历史")
+                val result = button("@e10", searchText, y = 300).takeIf { nativeResults && stage == 1 }
+                val nodes = result?.let { listOf(UiTreeNode("LinearLayout", it.bounds, ref = it.ref, clickable = true)) }.orEmpty()
+                return ScreenSnapshot(id, "com.example.target", listOfNotNull(field.takeIf { exposesSearchField }, section, result), 1080, 2400,
+                    windows = listOf(UiWindowTree(2, "application", 0, null, "com.example.target", true, true, nodes)))
+            }
+            val tile = button("@e2", "销售合同", y = 400)
+            val elements = buildList {
+                val title = when {
+                    stage < 2 -> "常用应用设置"
+                    nativeResults -> searchText
+                    else -> "审批-新"
+                }
+                add(label("@e1", title, y = 20))
+                if (stage < 2 && someVisibleControls) add(tile)
+            }
+            val web = UiTreeNode("WebView", listOf(0, 60, 999, 950), children = buildList {
+                add(UiTreeNode("TextView", listOf(0, 0, 0, 0), text = "隐藏标签", clickable = true))
+                if (someVisibleControls) {
+                    add(UiTreeNode("View", tile.bounds, ref = tile.ref, text = tile.name, clickable = true))
+                    add(UiTreeNode("EditText", listOf(131, 62, 955, 102), clickable = true,
+                        enabled = stage != 0, text = if (stage == 1) "审批-新" else null))
+                }
+            })
+            val windows = listOf(UiWindowTree(1, "application", 0, null, "com.example.target",
+                active = true, focused = true, nodes = if (stage < 2) listOf(web) else emptyList()))
+            return ScreenSnapshot(id, "com.example.target", elements, 1080, 2400, windows = windows)
+        }
+
+        override suspend fun snapshot() = view("web-${++snapshots}")
+        override suspend fun peek() = view("peek")
+        override suspend fun screenshotPng() = FRAME_A + stage.toByte() + if (searchWindow) 1.toByte() else 0.toByte()
+        override suspend fun tapXY(x: Int, y: Int): ActionResult {
+            actions += "tap:$x,$y"
+            if (opensSearchWindow && !searchWindow) searchWindow = true else stage++
+            return ActionResult.Ok(changed = true)
+        }
+        override suspend fun typeAt(x: Int, y: Int, text: String): ActionResult {
+            if (opensSearchWindow && !searchWindow) {
+                searchWindow = true
+                if (inputNotSent) {
+                    actions += "open-search"
+                    return ActionResult.Failed("input_not_sent", "The tapped editor did not take input focus; no text was sent.")
+                }
+            }
+            actions += "type:$x,$y:$text"
+            if (!exposesSearchField) return ActionResult.Ok(verification = com.wangzan101.mika.core.uistate.Verification.UNKNOWN)
+            searchText = text
+            stage++
+            return ActionResult.Ok(changed = true, verification = com.wangzan101.mika.core.uistate.Verification.MATCH)
+        }
+
+        override suspend fun typeText(ref: String?, snapshotId: String?, text: String): ActionResult {
+            actions += "type:$ref:$text"
+            searchText = text
+            stage++
+            return ActionResult.Ok(changed = true, verification = com.wangzan101.mika.core.uistate.Verification.MATCH)
+        }
+
+        override suspend fun tapRef(ref: String, snapshotId: String): ActionResult {
+            if (ref != "@e10" || stage != 1 || !nativeResults) return ActionResult.Failed("ref_expired")
+            actions += "tap:$ref"
+            stage++
+            return ActionResult.Ok(changed = true)
+        }
+    }
+
     private fun explorationSearchLoop(
         screen: ScreenPort, model: FakeModel, trace: MutableList<RunEvent>, vision: FakeModel? = null,
     ) = AgentLoop(model, toolDispatcher(screen, vision = vision?.let { VisionService(it, JvmTestImageOps) }), "BASE",

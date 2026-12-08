@@ -424,6 +424,20 @@ class ToolDispatcherWebTest {
     private fun upload(sid: String, ref: String, vararg paths: String) =
         call("web_upload", """{"ref":"$ref","snapshotId":"$sid","paths":[${paths.joinToString(",") { "\"$it\"" }}]}""")
 
+    @Test fun uploadTranslatesStableRefsToThePortPair() = runTest {
+        val web = FakeWebPort()
+        val t = toolDispatcher(FakeScreen(), web = web, workspacePath = { WorkspacePathCheck.Ok }, stableRefs = true)
+        t.go()
+        val sid = t.execute(call("web_observe")).content.s("snapshotId")
+        assertEquals("w1", sid)
+        assertEquals("true", t.execute(upload(sid, "@e2", "/workspace/a.jpg")).content.s("ok"))
+        assertEquals("wt1-1", web.uploadSnapshotId)
+        val retired = t.execute(upload(sid, "@e9", "/workspace/a.jpg")).content
+        assertEquals("ref_expired", retired.s("error"))
+        assertEquals("ref_retired", retired.s("cause"))
+        assertEquals(1, web.calls.count { it.startsWith("upload") })
+    }
+
     @Test fun uploadNeedsFileControl() = runTest {
         val web = FakeWebPort(); val t = d(web = web); val sid = t.webSid()
         val r = t.execute(upload(sid, "@e1", "/workspace/a.jpg")).content

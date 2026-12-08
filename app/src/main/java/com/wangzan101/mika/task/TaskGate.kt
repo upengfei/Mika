@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * AgentLoop 在每个会改动屏幕的工具之前调用 [pass]。按先后检查:
@@ -15,7 +16,7 @@ import kotlinx.coroutines.flow.update
  * 2. 任务被挪到主屏(用户在主屏打开了这个 App)→ 暂停,用户点「继续」后才把它挪回虚拟屏;
  *    Mika 不自己判断用户是否用完,避免在用户眼前把 App 抽走;
  * 3. 屏幕熄灭或锁屏 → 定时任务及另行授权的微信任务尝试唤醒/解锁，其他任务等待解锁；亮屏并解锁后自动继续。
- * 前两条只在这一步用的是手机(phone 为 true)时才查:网页、沙箱上的步骤不需要助手,也不会被挪到主屏。
+ * 这些检查只在这一步用的是手机(phone 为 true)时才查:网页、沙箱上的步骤不需要助手,也不会被挪到主屏。
  * 另外,用户在浏览器页上亲手摸了借给任务的页面([onUserOnPage])→ 不论哪种屏都先停下,用户点「继续」再接着做。
  * 不碰界面的步骤(模型推理、读屏)不经过这里,照常进行。
  */
@@ -27,6 +28,8 @@ class TaskGate(
     /** 无人值守任务遇到锁屏时调用;返回解锁状态,返回前必须按系统状态刷新 [locked]。 */
     private val unattendedUnlock: (suspend () -> String)? = null,
     private val unlockFailureMessage: () -> String = { tr(R.string.trigger_unlock_failed) },
+    private val pauseForUserActivity: Boolean = true,
+    private val resumeTimeoutMs: Long? = null,
     private val moveBack: suspend () -> Boolean,
 ) {
     private val movedAway = MutableStateFlow(false)
@@ -36,6 +39,7 @@ class TaskGate(
     @Volatile private var resumesAtMove = 0
 
     fun onTaskMovedAway() {
+        if (!pauseForUserActivity) return
         if (!movedAway.value) resumesAtMove = resumes.value
         movedAway.value = true
     }
@@ -47,7 +51,9 @@ class TaskGate(
      * 用户在浏览器页上亲手摸了借给任务的页面(他在操作,Mika 不能同时动):下一个会改动屏幕的工具之前停下,
      * 等用户点「继续」;任务服务据此立即显示暂停。
      */
-    fun onUserOnPage() { userOnPage.value = true }
+    fun onUserOnPage() {
+        if (pauseForUserActivity) userOnPage.value = true
+    }
 
     /** 用户在借出的页面上操作、还没点「继续」。 */
     val userOnPagePending: Boolean get() = userOnPage.value
@@ -65,7 +71,7 @@ class TaskGate(
             when {
                 userOnPage.value -> {
                     setWaiting(TaskState.Held(paused(USER_ON_PAGE)))
-                    userOnPage.first { !it }
+                    waitForUser(USER_ON_PAGE) { userOnPage.first { !it } }
                 }
                 onPhone && !shellAvailable.value -> {
                     pauseUntilResume(SHELL_DOWN, setWaiting)
@@ -75,7 +81,7 @@ class TaskGate(
                     while (shellAvailable.value && !moveBack()) pauseUntilResume(MOVE_BACK_FAILED, setWaiting)
                     if (shellAvailable.value) movedAway.value = false
                 }
-                locked.value -> {
+                onPhone && locked.value -> {
                     setWaiting(TaskState.Held(LOCKED))
                     if (unattendedUnlock == null) {
                         locked.first { !it }
@@ -97,16 +103,26 @@ class TaskGate(
     suspend fun pauseForUser(why: String, setWaiting: (TaskState?) -> Unit) {
         val seen = resumes.value
         setWaiting(TaskState.Held(GateReason("paused", why, resumable = true, needsYou = true)))
-        resumes.first { it != seen }
+        waitForUser(why) { resumes.first { it != seen } }
     }
 
     /** [seen]:从这个点击计数之后的「继续」才算;默认取当前值(先记下再显示暂停,显示后立刻点的也算)。 */
     private suspend fun pauseUntilResume(why: String, setWaiting: (TaskState?) -> Unit, seen: Int = resumes.value) {
         setWaiting(TaskState.Held(paused(why)))
-        resumes.first { it != seen }
+        waitForUser(why) { resumes.first { it != seen } }
+    }
+
+    private suspend fun waitForUser(why: String, wait: suspend () -> Unit) {
+        val limit = resumeTimeoutMs
+        if (limit == null) wait()
+        else if (withTimeoutOrNull(limit) { wait() } == null) {
+            throw UnattendedPauseException(tr(R.string.gate_unattended_timeout, (limit + 59_999) / 60_000, why))
+        }
     }
 
     companion object {
+        const val UNATTENDED_RESUME_TIMEOUT_MS = 10 * 60_000L
+
         /** 锁屏或熄屏:解锁后自动继续(运行记录里记成 waiting_unlock)。 */
         val LOCKED = GateReason("waiting_unlock")
 
@@ -129,6 +145,8 @@ class TaskGate(
         val USER_ON_PAGE: String get() = tr(R.string.gate_user_on_page)
     }
 }
+
+internal class UnattendedPauseException(message: String) : Exception(message)
 
 /** 无人值守任务无法通过系统锁屏；保留不含凭据的状态码,由任务服务转成有结果通知的失败终态。 */
 internal class UnattendedLockException(message: String, val status: String) : Exception("$message [$status]")

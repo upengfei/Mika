@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -18,7 +19,12 @@ class ChangeWaitTest {
         val treeChangedAt: Long = Long.MAX_VALUE,
     ) {
         var now = 0L
-        suspend fun run(before: IntArray?, fallback: (suspend () -> Boolean)? = null) = ChangeWait.awaitStableChange(
+        suspend fun run(
+            before: IntArray?, guarded: Boolean = false,
+            responseObserved: () -> Boolean = { false },
+            spotChanged: (suspend () -> Boolean)? = null,
+            fallback: (suspend () -> Boolean)? = null,
+        ) = ChangeWait.awaitStableChange(
             now = { now },
             sleep = { now += it },
             frame = { frameAt(now) },
@@ -26,6 +32,10 @@ class ChangeWaitTest {
             treeChanged = { now >= treeChangedAt },
             beforeFrame = before,
             fallback = fallback,
+            probeMs = if (guarded) ChangeWait.CAP_MS else ChangeWait.PROBE_MS,
+            requireVisualEvidence = guarded,
+            responseObserved = responseObserved,
+            spotChanged = spotChanged,
         )
     }
 
@@ -137,4 +147,33 @@ class ChangeWaitTest {
         assertFalse(noTarget.run(before) { false })
         assertTrue("ended at ${noTarget.now}", noTarget.now in ChangeWait.CAP_MS..(ChangeWait.CAP_MS + ChangeWait.POLL_MS))
     }
+
+    @Test fun formButtonRetriesExactlyOnceAfterAFullUnchangedObservation() = runTest {
+        var calls = 0
+        val fake = Fake(frameAt = { before })
+        assertFalse(fake.run(before, guarded = true) {
+            assertTrue(fake.now >= ChangeWait.CAP_MS)
+            calls++
+            true
+        })
+        assertTrue(calls == 1)
+    }
+
+    @Test fun formButtonDoesNotRetryAfterATransientResponseOrWithNoFrame() = runTest {
+        val responsive = Fake(frameAt = { before })
+        val noFrame = Fake(frameAt = { null })
+        val fallback: suspend () -> Boolean = { error("unexpected second click") }
+        assertFalse(responsive.run(before, guarded = true, responseObserved = { responsive.now >= 300 }, fallback = fallback))
+        assertFalse(noFrame.run(null, guarded = true, fallback = fallback))
+    }
+
+    @Test fun spotChangeCountsAndSkipsTheUnchangedFallback() = runTest {
+        var fallbacks = 0
+        val f = Fake(frameAt = { before })
+        assertTrue(f.run(before, fallback = { fallbacks++; true }, spotChanged = { true }))
+        assertEquals(0, fallbacks)
+        assertTrue("returned at probe ${f.now}", f.now >= ChangeWait.PROBE_MS)
+        assertTrue(f.now < ChangeWait.CAP_MS)
+    }
+
 }

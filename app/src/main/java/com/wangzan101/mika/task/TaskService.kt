@@ -136,6 +136,7 @@ class TaskService : Service() {
     internal fun rememberRecord(run: TaskRun, recordId: String) = center.markRecord(run, recordId)
     /** 几个任务共用的屏幕常亮锁。 */
     internal val wakeLock by lazy { SharedWakeLock(ScreenWakeLock(this)) }
+    private val scheduledCpuWake by lazy { SharedWakeLock(CpuWakeLock(this, "Shike:scheduled-run")) }
 
     private fun limit(): ParallelLimit {
         if (!parallel) return ParallelLimit(1, null)
@@ -258,6 +259,7 @@ class TaskService : Service() {
         lastStartId = startId
         // 系统重交旧启动请求、通知按钮或外部入口都可能在完全退出后到这里:不处理动作,也不让服务驻留
         if (FeatureFlags.get(this).quitRequested()) {
+            if (intent?.action == ACTION_START_TRIGGER) TriggerHandoffWake.release()
             stopSelf(startId)
             return START_NOT_STICKY
         }
@@ -275,13 +277,17 @@ class TaskService : Service() {
                 if (thread != null && text.isNotBlank()) queueFollowUp(thread, text, id, source)
             }
             ACTION_DRAIN_FOLLOWUPS -> drainReady(intent.getStringExtra(EXTRA_CONVERSATION))
-            ACTION_START_TRIGGER -> begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
-                provenance = RunProvenance(RunOrigin.Trigger, Attendance.Unattended),
-                triggerKey = intent.getStringExtra(EXTRA_TRIGGER_KEY),
-                triggerActionGoal = intent.getStringExtra(EXTRA_TRIGGER_ACTION),
-                triggerThreadId = intent.getStringExtra(EXTRA_TRIGGER_THREAD),
-                triggerCondition = intent.getStringExtra(EXTRA_TRIGGER_CONDITION),
-                scheduledCase = intent.getStringExtra(EXTRA_SCHEDULED_CASE)?.let { Json.decodeFromString<ScheduledCaseAttempt>(it) })
+            ACTION_START_TRIGGER -> try {
+                begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
+                    provenance = RunProvenance(RunOrigin.Trigger, Attendance.Unattended),
+                    triggerKey = intent.getStringExtra(EXTRA_TRIGGER_KEY),
+                    triggerActionGoal = intent.getStringExtra(EXTRA_TRIGGER_ACTION),
+                    triggerThreadId = intent.getStringExtra(EXTRA_TRIGGER_THREAD),
+                    triggerCondition = intent.getStringExtra(EXTRA_TRIGGER_CONDITION),
+                    scheduledCase = intent.getStringExtra(EXTRA_SCHEDULED_CASE)?.let { Json.decodeFromString<ScheduledCaseAttempt>(it) })
+            } finally {
+                TriggerHandoffWake.release()
+            }
             ACTION_START_MCP -> intent.getStringExtra(EXTRA_MCP_ID)?.let { id ->
                 if ((application as com.wangzan101.mika.MikaApp).remoteTasks.claimStart(id)) {
                     begin(intent.getStringExtra(EXTRA_GOAL).orEmpty(), intent.getStringExtra(EXTRA_CONVERSATION),
@@ -387,15 +393,19 @@ class TaskService : Service() {
         // 对话页先等服务空下来再交过来,但查完到交到之间别处(定时、电脑)可能先开始了一个,这里同样排上
         val store = ConversationStore.shared(this)
         val conversationId = requestedConversation ?: store.newConversation()
+        // 运行创建/入队时记下对话此刻的持久代次:对话在它收尾前被删,代次会加一,这次的写回随之作废。
+        // 删掉之后新触发的计划取到的是加过的新代次,照旧能在原编号下写出结果。
+        val epoch = store.epoch(conversationId)
         // 定时和电脑交来的任务不丢:这个对话还有任务时排在它后面
         val queueHere = provenance.origin == RunOrigin.Trigger || provenance.origin == RunOrigin.Mcp || provenance.origin == RunOrigin.Channel
         when (val r = center.tryStart(conversationId, newGoal, queueInConversation = queueHere,
-            channelPeer = channelPeer, channelMessageId = channelMessageId, followUp = followUp)) {
+            channelPeer = channelPeer, channelMessageId = channelMessageId, followUp = followUp, epoch = epoch)) {
             StartResult.DuplicateChannelMessage -> acknowledgeChannel(channelPeer, channelMessageId)
             StartResult.DuplicateFollowUp -> keepForeground()
             StartResult.AlreadyRunningInConversation -> keepForeground()
             is StartResult.Queued -> {
                 nameConversation(store, conversationId, newGoal, provenance)
+                r.run.conversationEpoch = epoch
                 r.run.provenance = provenance
                 r.run.triggerWindowKey = triggerKey
                 r.run.triggerActionGoal = triggerActionGoal
@@ -425,6 +435,7 @@ class TaskService : Service() {
                 taskState._conversationId.value = conversationId
                 // 清空成功标准、运行编号,状态置为「正在准备」
                 val run = r.run
+                run.conversationEpoch = epoch
                 run.provenance = provenance
                 run.triggerWindowKey = triggerKey
                 run.triggerActionGoal = triggerActionGoal
@@ -476,6 +487,7 @@ class TaskService : Service() {
     }
 
     private fun launch(run: TaskRun, store: ConversationStore) {
+        val cpu = if (run.provenance.origin == RunOrigin.Trigger) scheduledCpuWake.lease().also { it.acquire() } else null
         run.job = scope.launch {
             center.markRunning(run)
             // 定时任务没人在场,卡住了没人停:跑过设置里的最长运行时间就停下(默认不限制)
@@ -503,10 +515,16 @@ class TaskService : Service() {
             } catch (e: RemoteException) {
                 run.shellDied = true
                 TaskState.Failed(SHELL_DIED, FailKind.Environment)
+            } catch (e: UnattendedPauseException) {
+                TaskState.Failed(e.message.orEmpty(), FailKind.Environment)
             } catch (e: UnattendedLockException) {
                 TaskState.Failed(e.message.orEmpty(), FailKind.Environment)
             } catch (e: com.wangzan101.mika.core.access.AppAccessDenied) {
                 val reason = when (e.code) {
+                    com.wangzan101.mika.core.access.AppAccessDenied.TEST_TARGET_ON_MAIN -> {
+                        wasBlocked = true
+                        tr(R.string.mp_plan_target_on_main)
+                    }
                     "app_blocked" -> tr(R.string.task_app_blocked, e.packageName ?: tr(R.string.task_app_this_app))
                     "app_access_unavailable" -> tr(R.string.task_app_access_unavailable)
                     "app_access_protected" -> tr(R.string.task_app_protected)
@@ -592,7 +610,11 @@ class TaskService : Service() {
             onRunEnded(run, store)
         }
         // 收尾前被取消(服务退出)、放出来还没跑就被停掉时,替它拿着的屏幕锁没交出去也没放开:这里放开
-        run.job?.invokeOnCompletion { run.wakeHandoff?.release(); run.wakeHandoff = null }
+        run.job?.invokeOnCompletion {
+            cpu?.release()
+            run.wakeHandoff?.release()
+            run.wakeHandoff = null
+        }
     }
 
     private fun rejectScheduledCaseWhileTeaching(key: String?, attempt: ScheduledCaseAttempt?) {
@@ -769,7 +791,8 @@ class TaskService : Service() {
         }.copy(runId = runId, remoteTaskId = run.mcpExternalId, steers = steers, groups = groups, interruptedReplies = interrupted, finishedReplies = finished)
             // 这一轮留下了一页:记下站点(已经关了的连同原因),对话页那一轮下面据此显示
             .let { t -> keeper.recordFor(runId)?.let { (host, closed) -> t.copy(keptPage = host, keptPageClosed = closed) } ?: t }
-        runCatching { store.append(run.conversationId, turn, files) }.onFailure { Log.w(TAG, "could not save conversation turn", it) }
+        runCatching { store.append(run.conversationId, turn, files, runEpoch = run.conversationEpoch) }
+            .onFailure { Log.w(TAG, "could not save conversation turn", it) }
     }
 
     /**
@@ -1213,13 +1236,19 @@ class TaskService : Service() {
                 return
             }
             val checking = checkGoal != null
-            context.startForegroundService(Intent(context, TaskService::class.java).setAction(ACTION_START_TRIGGER)
-                .putExtra(EXTRA_GOAL, checkGoal ?: goal).putExtra(EXTRA_CONVERSATION, threadId)
-                .putExtra(EXTRA_TRIGGER_KEY, windowKey).putExtra(EXTRA_TRIGGER_THREAD, threadId)
-                .apply {
-                    if (checking) putExtra(EXTRA_TRIGGER_ACTION, goal).putExtra(EXTRA_TRIGGER_CONDITION, condition)
-                    scheduledCase?.let { putExtra(EXTRA_SCHEDULED_CASE, Json.encodeToString(it)) }
-                })
+            TriggerHandoffWake.hold(context)
+            try {
+                context.startForegroundService(Intent(context, TaskService::class.java).setAction(ACTION_START_TRIGGER)
+                    .putExtra(EXTRA_GOAL, checkGoal ?: goal).putExtra(EXTRA_CONVERSATION, threadId)
+                    .putExtra(EXTRA_TRIGGER_KEY, windowKey).putExtra(EXTRA_TRIGGER_THREAD, threadId)
+                    .apply {
+                        if (checking) putExtra(EXTRA_TRIGGER_ACTION, goal).putExtra(EXTRA_TRIGGER_CONDITION, condition)
+                        scheduledCase?.let { putExtra(EXTRA_SCHEDULED_CASE, Json.encodeToString(it)) }
+                    })
+            } catch (e: Exception) {
+                TriggerHandoffWake.release()
+                throw e
+            }
         }
 
         /** 渠道交来的任务保留回复地址；消息编号由登记处持久化去重。 */

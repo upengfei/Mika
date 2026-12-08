@@ -257,3 +257,18 @@ fun GlassSurface(
         )
     }
 }
+
+@Composable
+internal fun PageIntro(text: String) {
+    val c = MikaTheme.colors
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 12.dp)
+            .background(c.fill, MikaShapes.Card).border(0.5.dp, c.edge, MikaShapes.Card)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Icon(com.wangzan101.mika.ui.theme.MikaIcons.Info, null, Modifier.size(18.dp), tint = c.accent)
+        Text(text, Modifier.weight(1f), style = MikaType.Caption, color = c.ink2)
+    }
+}

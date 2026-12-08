@@ -1,5 +1,7 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.ui.components.PageIntro
+import com.wangzan101.mika.ui.components.PageEnter
 import com.wangzan101.mika.R
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.i18n.trPlural
@@ -199,6 +201,7 @@ fun SettingsScreen(
         page == SettingsPage.Root && !rootState.suPresent -> SettingsPage.Advanced
         else -> page
     }
+    PageEnter(visiblePage) {
     when (visiblePage) {
         SettingsPage.Home -> SettingsContent(
             status = status, androidRelease = androidRelease,
@@ -301,6 +304,7 @@ fun SettingsScreen(
         )
         SettingsPage.RunStats -> RunStatsScreen(remember { RunStore(context).metrics }, onBack = back)
         SettingsPage.Proactive -> com.wangzan101.mika.proactive.ProactiveScreen(onBack = back)
+    }
     }
 
     if (editingProxy) NetProxyDialog(
@@ -431,6 +435,7 @@ fun SettingsContent(
     var choosingStartupPage by rememberSaveable { mutableStateOf(false) }
     val check = Prerequisites.check(status, hasMainModel = mainModel != null)
     PageScaffold(stringResource(R.string.settings_title), onBack) {
+        PageIntro(stringResource(R.string.shike_intro_settings))
         StatusSummary(check, onProblem)
 
         GroupLabel(stringResource(R.string.settings_model))

@@ -25,6 +25,10 @@ internal object ClickFallback {
     )
     private val AUTH_WORDS = setOf("login", "logon", "signin")
     private val AUTH_CJK = setOf("登录", "立即登录", "登入")
+    private val CENTER_RETRY_CJK = setOf("提交", "提交表单", "提交申请", "登录", "立即登录", "登入", "创建", "立即创建", "新建", "确定", "确认")
+    private val CENTER_RETRY_EN = AUTH_WORDS + setOf("submit", "create", "confirm", "ok", "okay")
+    private val NO_REPEAT_CJK = listOf("支付", "付款", "交易", "订单", "删除", "转账", "验证码")
+    private val NO_REPEAT_EN = setOf("pay", "payment", "checkout", "order", "delete", "remove", "transfer", "otp")
 
     /**
      * 开关类按钮:第二条通道再点一次会把刚打开的状态关回去(收藏、关注、点赞、静音),
@@ -89,6 +93,15 @@ internal object ClickFallback {
         return words.any { it in AUTH_WORDS } || words.zipWithNext().any { (first, second) -> first + second in AUTH_WORDS }
     }
 
+    /** The scoped test run can retry common form buttons after an entirely unchanged observation. */
+    fun testCenterRetry(label: String?, resourceId: String?): Boolean {
+        val name = Hant.fold(label.orEmpty()).filter(Char::isLetterOrDigit).lowercase()
+        val words = resourceId?.let(::idWords).orEmpty()
+        if (NO_REPEAT_CJK.any { it in name } || words.any { it in NO_REPEAT_EN }) return false
+        if (name in CENTER_RETRY_CJK || name in CENTER_RETRY_EN || isLogin(label, resourceId)) return true
+        return name.isBlank() && words.any { it in CENTER_RETRY_EN }
+    }
+
     private fun idWords(resourceId: String) = resourceId.substringAfterLast('/').split(ID_SPLIT)
         .filter(String::isNotEmpty).map(String::lowercase)
 
@@ -102,6 +115,7 @@ internal object ClickFallback {
         screenWidth: Int,
         screenHeight: Int,
         candidates: Iterable<Candidate<T>>,
+        filterAction: (Candidate<T>) -> Boolean = { !mayBeOutward(it.label, it.resourceId) },
     ): T? {
         if (screenWidth <= 0 || screenHeight <= 0) return null
         val maxArea = (screenWidth.toLong() * screenHeight * MAX_AREA_SHARE).toLong()
@@ -112,7 +126,7 @@ internal object ClickFallback {
                     c.width > 0 && c.height in 1..maxHeight &&
                     c.area in 1..maxArea &&
                     c.contains(x, y) &&
-                    !mayBeOutward(c.label, c.resourceId)
+                    filterAction(c)
             }
             .minWithOrNull(
                 compareBy<Candidate<T>> { it.area }

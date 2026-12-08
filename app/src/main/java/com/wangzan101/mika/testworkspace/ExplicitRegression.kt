@@ -43,5 +43,8 @@ internal fun buildExplicitRegression(
     return RouteChoice(
         Route("explicit-${contract.id}", goal, 0, listOf(target), mapOf(target to version), steps, lastUsedMs = 0),
         emptyList(), explicitSteps = true,
+        checkpoints = contract.assertions.filter { it.afterStepId != null }.groupBy { assertion ->
+            contract.steps.indexOfFirst { it.id == assertion.afterStepId }
+        },
     )
 }

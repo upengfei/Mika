@@ -1,5 +1,7 @@
 package com.wangzan101.mika.core.cap.web
 
+import com.wangzan101.mika.core.model.takeWhole
+
 import com.wangzan101.mika.core.record.Redactor
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -492,6 +494,6 @@ ${SelectorPolicy.JS}  const DENIED = new Set(${js(DENIED_PROPS)});
         }
         val json = Redactor.pageData(str("json") ?: "null")
         val truncated = (value["truncated"] as? JsonPrimitive)?.booleanOrNull == true || json.length > EVAL_RESULT_MAX_CHARS
-        return EvalJs.Ok(json.take(EVAL_RESULT_MAX_CHARS), truncated, fresh)
+        return EvalJs.Ok(json.takeWhole(EVAL_RESULT_MAX_CHARS), truncated, fresh)
     }
 }

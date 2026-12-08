@@ -1,0 +1,16 @@
+<resources>
+    <string translatable="false" name="shike_intro_workspace">选择项目和目标应用。用 AI 探索新流程，或从用例库运行固定回归。</string>
+    <string translatable="false" name="shike_intro_projects">在项目中管理被测应用、套件和用例。切换项目后，工作区按选中的项目显示。</string>
+    <string translatable="false" name="shike_intro_suites">把可一起回归的用例放进同一套件，并按需要调整运行顺序。</string>
+    <string translatable="false" name="shike_intro_cases">用例保存步骤、断言和版本。运行前可展开详情核对，修改后会生成新版本。</string>
+    <string translatable="false" name="shike_intro_history">查看正在执行和已结束的任务。打开一条记录可查看执行步骤及结果。</string>
+    <string translatable="false" name="shike_intro_reports">打开已结束的测试查看断言和失败证据，或导出报告。</string>
+    <string translatable="false" name="shike_intro_report">对照断言和失败截图定位问题。需要查看完整操作时可打开运行时间线。</string>
+    <string translatable="false" name="shike_intro_settings">首次测试前，先配置主模型并检查手机操作是否就绪。</string>
+    <string translatable="false" name="shike_intro_phone">运行手机用例前，请确认无障碍服务与手机操作助手均已连接。</string>
+    <string translatable="false" name="shike_intro_work">在这里调整执行节奏、步数和 Token 上限。夜间计划可设置最长运行时间。</string>
+    <string translatable="false" name="shike_intro_models">先添加服务商并测试连接，再选择用于任务规划的主模型。</string>
+    <string translatable="false" name="shike_intro_plans">定时任务可以运行文字指令或指定版本的测试用例。运行结果可从计划记录打开。</string>
+    <string translatable="false" name="shike_attach_copy_to_workspace">复制到工作区</string>
+    <string translatable="false" name="gate_unattended_timeout">无人值守任务等待处理超过 %1$d 分钟，已结束。暂停原因：%2$s</string>
+</resources>

@@ -55,6 +55,10 @@ shike doctor --json
 
 ADB 会在选定设备上查找已安装的 Shike。两种 Shike 构建并存时，从目标 App 的电脑连接页复制含 `--package` 的命令，后续操作使用同一个包名。已有通过 `mika` 调用的脚本仍可使用。
 
+## 查看设备窗口
+
+设备已通过 ADB 授权时，可用 `shike screen --json` 查看主屏和虚拟屏的窗口及可访问控件，按 `display_id` 区分。多个设备在线时用 `--device` 指定，非默认 ADB 服务端口用 `--adb-server-port` 指定。
+
 ## 安装与维护
 
 安装、升级、回退和卸载见 [CLI / Skill 安装指南](computer-install.md)。CLI 与 MCP 通常二选一。手机需要 task API v1,官方 APK 从 v0.1.23 起提供。

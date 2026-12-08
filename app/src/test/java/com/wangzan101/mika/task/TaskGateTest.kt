@@ -197,6 +197,17 @@ class TaskGateTest {
     }
 
     @Test
+    fun testModeDoesNotPauseWhenUserMovesOrTouchesTheTarget() = runTest {
+        val automated = TaskGate(locked, shellUp, pauseForUserActivity = false) { error("window recovery runs before the gate") }
+        automated.onTaskMovedAway()
+        automated.onUserOnPage()
+        automated.pass { reported += it }
+        assertEquals(null, reported.last())
+        assertFalse(automated.movedAwayPending)
+        assertFalse(automated.userOnPagePending)
+    }
+
+    @Test
     fun helperLossPausesUntilBackAndUserContinues() = runTest {
         shellUp.value = false
         var passed = false
@@ -256,29 +267,29 @@ class TaskGateTest {
         assertEquals(null, reported.last())
     }
 
-    /** 网页、沙箱上的步骤不需要内置助手,也不会被挪到主屏:只看锁屏。 */
     @Test
-    fun shellAndMovedAwayOnlyCheckedForPhoneSteps() = runTest {
+    fun onlyPhoneStepsCheckTheHelperAndScreenLock() = runTest {
         shellUp.value = false
+        locked.value = true
         gate.onTaskMovedAway()
+
         gate.pass({ false }) { reported += it }
         assertEquals(listOf<TaskState?>(null), reported)
-        var passed = false
-        launch { gate.pass({ true }) { reported += it }; passed = true }
+
+        launch { gate.pass({ true }) { reported += it } }
         runCurrent()
-        assertFalse(passed)
         assertEquals(TaskState.Held(TaskGate.paused(TaskGate.SHELL_DOWN)), reported.last())
-        // 锁屏照样挡网页的步骤
-        reported.clear()
-        locked.value = true
-        var webPassed = false
-        launch { gate.pass({ false }) { reported += it }; webPassed = true }
-        runCurrent()
-        assertFalse(webPassed)
-        assertEquals(TaskState.Held(TaskGate.LOCKED), reported.last())
-        locked.value = false
-        runCurrent()
-        assertTrue(webPassed)
         coroutineContext.cancelChildren()
+    }
+
+    @Test
+    fun unattendedTaskStopsWhenNobodyResumesIt() = runTest {
+        val unattended = TaskGate(locked, shellUp, resumeTimeoutMs = 500L) { error("No one resumed the task") }
+        unattended.onTaskMovedAway()
+
+        val result = runCatching { unattended.pass { reported += it } }
+
+        assertTrue(result.exceptionOrNull() is UnattendedPauseException)
+        assertEquals(listOf(TaskState.Held(TaskGate.paused(TaskGate.MOVED_AWAY))), reported)
     }
 }

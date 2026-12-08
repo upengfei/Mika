@@ -1,5 +1,8 @@
 package com.wangzan101.mika.core.cap.web
 
+import com.wangzan101.mika.core.model.takeWhole
+import com.wangzan101.mika.core.model.wholeEnd
+
 import com.wangzan101.mika.core.uistate.ScreenCheck
 import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.core.uistate.ScreenFacts
@@ -24,6 +27,23 @@ data class PageRead(
     /** 读之前滚一遍触发懒加载、等正文稳定;核查取证时为 false,只读不动页面。 */
     val lazy: Boolean = true,
 )
+
+/** 分段读出的正文。 */
+data class PageSegment(val text: String, val nextOffset: Int?) {
+    val truncated: Boolean get() = nextOffset != null
+}
+
+/** 从 [PageRead.offset] 起、至多 [PageRead.maxChars] 个 UTF-16 单元,切点不落在 emoji 中间。 */
+fun PageRead.segment(text: String): PageSegment {
+    val position = offset.coerceIn(0, text.length)
+    val start = if (position in 1 until text.length && text[position].isLowSurrogate() &&
+        text[position - 1].isHighSurrogate()) position - 1 else position
+    // 一格装不下首字符时仍要让下一段前进。
+    val end = text.wholeEnd(start, maxChars.coerceAtLeast(1)).let {
+        if (it == start && start < text.length) start + Character.charCount(text.codePointAt(start)) else it
+    }
+    return PageSegment(text.substring(start, end), end.takeIf { it < text.length })
+}
 
 /** 这页读出来怎么样:正文够不够、要不要先登录、被不被拒、内容是不是主要在图里。[wire] 是给模型的写法。 */
 enum class ReadVerdict(val wire: String) {
@@ -246,8 +266,8 @@ object PageDigest {
     }
 
     private fun collapsed(g: Part.Group): String {
-        val name = g.kind + (g.label.takeIf { it.isNotBlank() }?.let { " \"${it.take(60)}\"" } ?: "")
-        val sample = g.lines.take(PREVIEW_ITEMS).joinToString(" | ").let { if (it.length > PREVIEW_CHARS) it.take(PREVIEW_CHARS) + "…" else it }
+        val name = g.kind + (g.label.takeIf { it.isNotBlank() }?.let { " \"${it.takeWhole(60)}\"" } ?: "")
+        val sample = g.lines.take(PREVIEW_ITEMS).joinToString(" | ").let { if (it.length > PREVIEW_CHARS) it.takeWhole(PREVIEW_CHARS) + "…" else it }
         val count = if (g.links > 0) "${g.links} links" else "${g.lines.size} lines"
         return "<<collapsed $name · $count · $sample>>"
     }

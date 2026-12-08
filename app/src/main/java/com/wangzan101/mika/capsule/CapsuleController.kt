@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.TransformOrigin
 import android.graphics.Rect
@@ -54,7 +55,6 @@ import com.wangzan101.mika.takeover.TakeoverQueue
 import com.wangzan101.mika.ui.ChatCopy
 import com.wangzan101.mika.ui.FollowUpMode
 import com.wangzan101.mika.ui.VoiceCopy
-import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.voice.HoldToTalk
 import com.wangzan101.mika.voice.SpeechChoice
 import com.wangzan101.mika.voice.SpeechFailure
@@ -90,7 +90,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * 悬浮胶囊的接线:把各任务的状态([TaskCenterState.runs] 和每个 [TaskRun] 的状态、接管阶段、活动)、开关、
  * Mika 界面在不在前台([AppForeground])、屏幕亮没亮([DeviceStateWatcher])、无障碍服务在不在交给 [CapsuleModel],
  * 按它的结果经 [com.wangzan101.mika.cap.phone.a11y.OverlayHost] 加上、挪动或拆掉浮层窗口。
- * 点一颗或胶囊展开卡片([CapsuleCards] 定内容,只说一件事),点卡片外面、收起按钮或返回收回成一颗(看过的不再展开,模型记着);卡片和胶囊上的按钮都转成任务服务现有的动作。
+ * 点胶囊展开快捷入口，急事直接打开卡片([CapsuleCards] 定内容),点卡片外面、收起按钮或返回收回成一颗(看过的不再展开,模型记着);卡片和胶囊上的按钮都转成任务服务现有的动作。
  * 一颗和卡片各在一个窗口里、各待各的位置(见 [window]):展开时一颗那个窗口显式隐藏,卡片在自己的窗口里从那一颗的方位缩放、淡入,
  * 收起时缩回去,一颗再在边上冒出来([OverlayMotion]:只动图层,不挪窗口,也不逐帧改窗口大小)。
  * 双击一颗或胶囊(见 [DoubleTap]:单击要等双击的时限过去才展开,两下还要同来源、落点相近)把用户此刻的屏幕截进那张卡片的输入框预览,
@@ -235,6 +235,10 @@ class CapsuleController(
     private var cardWindow: OverlayWindow? = null
     /** 长按说话时的面板,在一颗那个窗口下面(压暗不盖住胶囊);平时空着没有大小。加不上时不能长按说话。 */
     private var panelWindow: OverlayWindow? = null
+    private var shortcutWindow: OverlayWindow? = null
+    private var shortcutArea: DockArea? = null
+    private var openingNewChat = false
+    private var cardOpenJob: Job? = null
     /** 窗口加在哪个服务实例上;服务换了,旧窗口已随旧实例拆掉。 */
     private var windowOn: ScreenAccessibility? = null
     /** 在这个服务实例上加窗口失败过:不再试,等服务重连。 */
@@ -284,6 +288,7 @@ class CapsuleController(
         scope.launch { tasks.summarizing.collect { threadOf?.let(::loadPast) } }
         // 对话删掉了:见 [forget]
         scope.launch { ConversationStore.shared(context).deletions.collect(::forget) }
+        scope.launch { ConversationStore.shared(context).current.collect { if (last?.mikaInForeground == true) refresh() } }
         // 卡片上这个对话的标题变了(用户在侧栏改了名、后台起好了标题):卡片顶上「接着「…」聊」跟着换
         scope.launch {
             val store = ConversationStore.shared(context)
@@ -413,6 +418,9 @@ class CapsuleController(
             serviceAvailable = service != null && service !== failedOn, cardOpen = expanded, kept = s.kept, fullscreen = s.fullscreen,
             notices = s.notices,
             observedExplorationRun = observedExploration?.first,
+            viewing = if (s.mikaInForeground) {
+                (ConversationStore.shared(context).currentChat() as? com.wangzan101.mika.chat.CurrentChat.Open)?.id
+            } else null,
         )
         val shown = model.update(inputs, System.currentTimeMillis()) as? CapsuleView.Shown
         schedule(model.nextChangeAt)
@@ -420,12 +428,15 @@ class CapsuleController(
             hide()
             return
         }
+        val previousKind = view?.kind
         // App 已交到你手上:顶部那一条代替卡片
         if (shown.kind == CapsuleKind.HandedOver) resetCard()
         view = shown
+        if (shown.kind.opensDirectly || shown.kind != previousKind) closeShortcuts()
         card = when {
             !expanded -> null
             s.mikaInForeground -> CapsuleCards.of(model.cardRuns().filter { it.run.key == shown.runKey })
+            openingNewChat -> CardView.Chat(null, fresh = true)
             else -> CapsuleCards.of(model.cardRuns(), follow, idle, s.kept)
         }
         if (expanded && card == null) resetCard()
@@ -507,6 +518,7 @@ class CapsuleController(
 
     private fun hide() {
         resetTaps()
+        closeShortcuts()
         snap?.cancel()
         fadeJob?.cancel()
         look = null
@@ -534,6 +546,8 @@ class CapsuleController(
     }
 
     private fun resetCard() {
+        cardOpenJob?.cancel()
+        openingNewChat = false
         expanded = false
         closing = false
         cardOut = false
@@ -551,7 +565,7 @@ class CapsuleController(
     /** 两个窗口交替时显式显隐;空内容只负责排版,不承担把系统窗口旧帧撤下屏幕的职责。 */
     private fun syncWindowVisibility() {
         val visible = capsuleWindowVisibility(expanded, cardOut, closing)
-        window?.setVisible(visible.capsule)
+        window?.setVisible(visible.capsule && shortcutWindow == null)
         cardWindow?.setVisible(visible.card)
     }
 
@@ -681,13 +695,14 @@ class CapsuleController(
         if (capturing) return
         scope.launch {
             if (v.kind == CapsuleKind.Idle || v.kind == CapsuleKind.Notice) idle = loadIdle()
+            else v.conversationId?.let(::rememberConversation)
             val target = CapsuleCards.of(model.cardRuns(), follow, idle)
             val kind = target?.let(CapsuleCards::input)?.kind
             if (target == null || kind == null) {
                 expand()
                 return@launch
             }
-            CapsuleCards.conversationOf(target)?.let { follow = it }
+            CapsuleCards.conversationOf(target)?.let(::rememberConversation)
             open()
             refresh()
             val shot = captureScreen() ?: return@launch
@@ -755,19 +770,30 @@ class CapsuleController(
      */
     private fun startIn(conversationId: String, text: String) {
         TaskService.start(context, text, conversationId)
-        follow = conversationId
-        idle = idle?.let { CardView.Chat(conversationId, title = if (it.target == conversationId) it.title else ScreenCopy.plain(text)) }
+        openingNewChat = false
+        rememberConversation(conversationId)
+        idle = idle?.copy(title = idle?.title ?: ScreenCopy.plain(text))
+    }
+
+    private fun rememberConversation(id: String) {
+        follow = id
+        CapsuleIdle.started(ConversationStore.shared(context), id)
+        idle = CardView.Chat(id, title = idle?.takeIf { it.target == id }?.title, current = true)
     }
 
     /** 示范开始后收起卡片，免得盖住用户要指的地方。 */
     fun yieldToTeaching() {
+        closeShortcuts()
         if (expanded) collapse()
     }
 
     /** 点开空闲图标:先读用户此刻在哪个对话([loadIdle]),再展开(来回由 [updateThread] 读)。 */
     private fun openIdle() {
-        scope.launch {
-            idle = loadIdle()
+        cardOpenJob?.cancel()
+        cardOpenJob = scope.launch {
+            val current = loadIdle()
+            idle = current
+            follow = current.target
             open()
             refresh()
         }
@@ -899,7 +925,7 @@ class CapsuleController(
         val idleFor = System.currentTimeMillis() - lastActive
         val before = edgeHidden
         edgeHidden = CapsuleEdge.hidden(last?.hideAtEdge == true, v.kind, v.pill, v.needCount,
-            expanded || capturing, dragging, talk.active, note != null, idleFor)
+            expanded || shortcutWindow != null || capturing, dragging, talk.active, note != null, idleFor)
         alpha = if (expanded || dragging) 1f else CapsuleFade.alpha(v.kind, v.needCount, v.pill, idleFor, last?.opacity?.alpha ?: CapsuleIdleOpacity.DEFAULT.alpha)
         if (before != edgeHidden) {
             applyDrag()
@@ -967,6 +993,7 @@ class CapsuleController(
         val w = window ?: return
         if (dragging || snap?.isRunning == true) return
         val a = area() ?: return
+        if (shortcutArea != null && shortcutArea != a) closeShortcuts()
         placeCard()
         val h = w.height.coerceAtLeast(dp(PILL_DP))
         if (isBar()) {
@@ -1124,6 +1151,7 @@ class CapsuleController(
 
     /** 读屏时代替拖动:换到另一边。 */
     private fun swapSide() {
+        closeShortcuts()
         resetTaps()
         dock = dock.copy(side = if (dock.side == DockSide.Left) DockSide.Right else DockSide.Left)
         flags.setCapsuleDock(dock)
@@ -1264,11 +1292,20 @@ class CapsuleController(
 
     /** 胶囊上闪着一句时点它:那句说要打开 Mika 就打开,否则只收掉那句;这一下不参与单击或双击计时。 */
     private fun tapCapsule() {
+        if (shortcutWindow != null) {
+            closeShortcuts()
+            return
+        }
         val n = note
         clearNote()
         if (n != null) {
             resetTaps()
             if (n.opensMika) open(null)
+            return
+        }
+        if (view?.kind?.opensDirectly == true) {
+            resetTaps()
+            expand()
             return
         }
         val touch = capsuleTouch
@@ -1277,7 +1314,7 @@ class CapsuleController(
         if (touch == null || age == null || age !in 0..taps.timeoutMs) {
             // 读屏直接执行 onClick,没有 MotionEvent:它是一次明确的单击,不和之前摸过胶囊拼成双击
             resetTaps()
-            expand()
+            openShortcuts()
             return
         }
         tap(touch)
@@ -1297,19 +1334,112 @@ class CapsuleController(
                 tapJob?.cancel()
                 tapJob = scope.launch {
                     delay(taps.timeoutMs)
-                    if (taps.settle(SystemClock.uptimeMillis())) expand()
+                    if (taps.settle(SystemClock.uptimeMillis())) openShortcuts()
                 }
             }
         }
     }
 
+    private fun openShortcuts() {
+        val shown = view ?: return
+        if (shown.kind.opensDirectly) {
+            expand()
+            return
+        }
+        if (closing) resetCard()
+        if (expanded || shortcutWindow != null || talk.active || capturing) return
+        val a = area() ?: return
+        val ball = window ?: return
+        val host = windowOn?.overlays() ?: return
+        val side = dock.side
+        val x = if (side == DockSide.Left) a.left + dp(24) + room() else a.right - dp(24) - room()
+        val center = IntOffset(x, placedY + ball.height.coerceAtLeast(dp(PILL_DP)) / 2)
+        val shortcuts = buildList {
+            if (model.unseen().isNotEmpty()) add(CapsuleShortcut.Result)
+            add(if (shown.kind == CapsuleKind.Idle) CapsuleShortcut.Continue else CapsuleShortcut.Status)
+            add(CapsuleShortcut.New)
+            add(CapsuleShortcut.Screenshot)
+            if (canTalk()) add(CapsuleShortcut.Voice)
+        }
+        val layout = CapsuleShortcutLayout.fit(a, center, side, shortcuts.size, context.resources.displayMetrics.density)
+        if (layout == null) {
+            expand()
+            return
+        }
+        val pos = OverlayPlacement(Gravity.TOP or Gravity.LEFT, layout.bounds.left, layout.bounds.top)
+        val menu = host.open(pos, ::closeShortcuts) {
+            MikaTheme(reduceMotion = animationsOff(context)) {
+                CapsuleShortcuts(layout, shortcuts, ::closeShortcuts, ::useShortcut)
+            }
+        }
+        if (menu == null) {
+            expand()
+            return
+        }
+        shortcutWindow = menu
+        shortcutArea = a
+        syncWindowVisibility()
+        wake()
+    }
+
+    private fun closeShortcuts() {
+        val menu = shortcutWindow ?: return
+        shortcutWindow = null
+        shortcutArea = null
+        menu.close()
+        syncWindowVisibility()
+    }
+
+    private fun useShortcut(shortcut: CapsuleShortcut) {
+        if (shortcutWindow == null) return
+        closeShortcuts()
+        when (shortcut) {
+            CapsuleShortcut.Status, CapsuleShortcut.Continue -> expand()
+            CapsuleShortcut.New -> {
+                cardOpenJob?.cancel()
+                follow = null
+                openingNewChat = true
+                inputUi = CardInputUi()
+                open()
+                refresh()
+                openInput()
+            }
+            CapsuleShortcut.Screenshot -> previewScreen()
+            CapsuleShortcut.Voice -> beginTalk(byTouch = false)
+            CapsuleShortcut.Result -> openUnseenResult()
+        }
+    }
+
+    private fun openUnseenResult() {
+        val run = model.unseen().firstOrNull() ?: return
+        val report = run.runId?.takeIf {
+            com.wangzan101.mika.BuildConfig.BUILD_TYPE == "workspace" &&
+                com.wangzan101.mika.testworkspace.parseTestRunIdentity(run.goal) != null
+        }
+        if (report != null) {
+            follow = run.conversationId
+            CapsuleIdle.started(ConversationStore.shared(context), run.conversationId)
+            idle = CardView.Chat(run.conversationId, current = true)
+        }
+        val intent = TaskService.openAppIntent(context, run.conversationId)
+        if (report != null) {
+            intent.removeExtra(com.wangzan101.mika.ui.MainActivity.EXTRA_OPEN_CONVERSATION)
+            intent.putExtra(com.wangzan101.mika.ui.MainActivity.EXTRA_OPEN_TEST_REPORT, report)
+        }
+        runCatching { context.startActivity(intent) }
+            .onSuccess { model.viewed(run.conversationId); rememberConversation(run.conversationId) }
+            .onFailure { Log.w(TAG, "could not open task result from capsule", it) }
+    }
+
     /** 展开卡片(空闲图标是空闲卡片)。每次展开都按用户此刻在哪个对话重读一次空闲卡片,不拿上次那份。 */
     private fun expand() {
         val v = view ?: return
+        closeShortcuts()
         // 值得提醒:单击把挑出来的几条通知写进今天的提醒对话(Mika 的一条消息,不调模型),那个对话成为当前对话;
         // 再和空闲时一样展开卡片,卡片接着的就是它。没写成(出了错)也照常展开。双击发屏幕、长按说话和空闲时一样
         if (v.kind == CapsuleKind.Notice) {
-            scope.launch {
+            cardOpenJob?.cancel()
+            cardOpenJob = scope.launch {
                 com.wangzan101.mika.proactive.NoticeHintList.openTalk(context)
                 idle = loadIdle()
                 open()
@@ -1321,14 +1451,15 @@ class CapsuleController(
             openIdle()
             return
         }
+        cardOpenJob?.cancel()
+        // Open the run represented by the capsule, including the active confirmation or takeover.
+        val target = v.conversationId
+        target?.let { model.viewed(it); rememberConversation(it) }
         open()
         refresh()
-        scope.launch {
-            val fresh = loadIdle()
-            if (fresh != idle) {
-                idle = fresh
-                refresh()
-            }
+        if (target == null) cardOpenJob = scope.launch {
+            idle = loadIdle()
+            refresh()
         }
     }
 
@@ -1349,6 +1480,7 @@ class CapsuleController(
     }
 
     private fun freshChat(fresh: Boolean) {
+        openingNewChat = fresh
         idle = idle?.copy(fresh = fresh)
         refresh()
     }
@@ -1522,9 +1654,9 @@ class CapsuleController(
                     side = dock.side,
                     tapLabel = when {
                         n?.opensMika == true -> tr(R.string.capsule_voice_open)
-                        v.kind == CapsuleKind.Idle -> CapsuleCopy.TALK
                         v.kind == CapsuleKind.Notice -> tr(R.string.notice_hint_open)
-                        else -> CapsuleCopy.EXPAND
+                        v.kind.opensDirectly -> CapsuleCopy.EXPAND
+                        else -> tr(R.string.shike_capsule_shortcuts)
                     },
                     onSwapSide = if (v.kind == CapsuleKind.HandedOver) null else ::swapSide,
                     alpha = alpha,

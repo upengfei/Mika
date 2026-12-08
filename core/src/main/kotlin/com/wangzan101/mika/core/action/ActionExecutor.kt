@@ -385,6 +385,10 @@ class ActionExecutor(
 
     private suspend fun execute(s: Step, sub: SubActions?): ToolExecution {
         val call = if (s.offScreen && offScreen != null) offScreen.capTimeout(s.call, s.args) else s.call
+        val vision = s.origin as? Origin.ExplorationVision
+        if (vision != null && tools.interfaces.evidenceFrame()?.contentEquals(vision.expectedFrame) != true) {
+            return com.wangzan101.mika.core.tool.fail("vision_frame_changed", "截图已变化，本步未操作。")
+        }
         val cap = s.origin.policy.actionCapMs ?: return tools.execute(call, pass, s.origin.step, sub)
         // 动作自己有上限
         return withTimeoutOrNull(cap) { tools.execute(call, pass, s.origin.step, sub) } ?: ToolExecution(buildJsonObject {

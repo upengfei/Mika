@@ -122,6 +122,7 @@ internal fun AttachPanelHost(
     onPicked: (List<String>) -> Unit,
     onToggle: (PendingAttachment) -> Boolean,
     onDeviceFiles: (() -> Unit)? = null,
+    onCopy: ((List<String>) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -174,10 +175,10 @@ internal fun AttachPanelHost(
         if (granted) startCamera()
     }
     val album = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(AttachTray.LIMIT)) { uris ->
-        onPicked(uris.map { it.toString() })
+        (onCopy ?: onPicked)(uris.map { it.toString() })
     }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        onPicked(uris.map { it.toString() })
+        (onCopy ?: onPicked)(uris.map { it.toString() })
     }
     val openAlbum = { album.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }
     AttachPanel(
@@ -191,7 +192,11 @@ internal fun AttachPanelHost(
         onAlbum = openAlbum,
         onFiles = { files.launch(arrayOf("*/*")) },
         onDeviceFiles = onDeviceFiles,
-        onToggle = { if (!onToggle(it)) Toast.makeText(context, AttachCopy.FULL, Toast.LENGTH_SHORT).show() },
+        copyPhotos = onCopy != null,
+        onToggle = { photo ->
+            if (onCopy != null && selected.none { it.uri == photo.uri }) onCopy(listOf(photo.uri))
+            else if (!onToggle(photo)) Toast.makeText(context, AttachCopy.FULL, Toast.LENGTH_SHORT).show()
+        },
         onGrant = {
             val activity = context.findActivity()
             val blocked = access == PhotoAccess.None && RecentPhotos.asked(context) && activity != null &&
@@ -221,6 +226,7 @@ internal fun AttachPanel(
     onGrant: () -> Unit,
     modifier: Modifier = Modifier,
     onDeviceFiles: (() -> Unit)? = null,
+    copyPhotos: Boolean = false,
 ) {
     val c = MikaTheme.colors
     Column(modifier.fillMaxSize().testTag("attach-panel").padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 8.dp)) {
@@ -262,7 +268,7 @@ internal fun AttachPanel(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 contentPadding = PaddingValues(bottom = 4.dp),
             ) {
-                items(recent, key = { it.uri }) { p -> RecentCell(p, AttachTray.order(selected, p.uri)) { onToggle(p) } }
+                items(recent, key = { it.uri }) { p -> RecentCell(p, AttachTray.order(selected, p.uri), copyPhotos) { onToggle(p) } }
             }
         }
     }
@@ -291,7 +297,12 @@ private fun PanelLink(text: String, onClick: () -> Unit) {
 
 /** 最近的一张照片:方块缩略图;选中时蓝框、淡蓝罩、右上角蓝底序号,没选时右上角一个空心圈。 */
 @Composable
-private fun RecentCell(photo: PendingAttachment, order: Int?, onClick: () -> Unit) {
+private fun RecentCell(photo: PendingAttachment, order: Int?, copyPhotos: Boolean, onClick: () -> Unit) {
+    val action = when {
+        order != null -> R.string.attach_deselect
+        copyPhotos -> R.string.shike_attach_copy_to_workspace
+        else -> R.string.attach_select
+    }
     val c = MikaTheme.colors
     val thumb = rememberAttachImage(AttachImage.Picked(photo.uri), RECENT_PX)
     Box(

@@ -39,10 +39,15 @@ internal object ChangeWait {
         treeChanged: () -> Boolean,
         beforeFrame: IntArray?,
         fallback: (suspend () -> Boolean)? = null,
+        probeMs: Long = PROBE_MS,
+        requireVisualEvidence: Boolean = false,
+        responseObserved: () -> Boolean = { false },
+        /** 粗格子看不出变化时再看点击处那一小块;返回 true 表示变化留下来了,不再补点。 */
+        spotChanged: (suspend () -> Boolean)? = null,
     ): Boolean {
         val start = now()
         var deadline = start + CAP_MS
-        val probeDeadline = start + PROBE_MS
+        val probeDeadline = start + probeMs
         var probePending = fallback != null
         var prev = frame()
         var wait = POLL_MS
@@ -57,17 +62,22 @@ internal object ChangeWait {
             val stable = if (prev == null || cur == null) prev == null && cur == null else !FrameMath.differs(prev, cur)
             val frameChanged = FrameMath.differs(beforeFrame, cur)
             if (quiet && stable && frameChanged) return true
-            if (treeDiff || frameChanged) probePending = false
+            if (treeDiff || frameChanged || responseObserved()) probePending = false
             if (probePending && now() >= probeDeadline) {
                 probePending = false
-                if (quiet && stable && fallback != null && fallback()) {
-                    deadline = now() + CAP_MS
-                    prev = frame()
-                    wait = POLL_MS
-                    continue
+                if (quiet && stable && (!requireVisualEvidence || (beforeFrame != null && cur != null))) {
+                    if (spotChanged?.invoke() == true) return true
+                    val latest = frame()
+                    if (fallback != null && quietForMs() >= QUIET_MS && !responseObserved() && !treeChanged() &&
+                        !FrameMath.differs(cur, latest) && fallback()) {
+                        deadline = now() + CAP_MS
+                        prev = frame()
+                        wait = POLL_MS
+                        continue
+                    }
                 }
             }
-            if (now() >= deadline) return frameChanged || treeDiff
+            if (now() >= deadline) return FrameMath.differs(beforeFrame, frame()) || treeChanged() || spotChanged?.invoke() == true
             wait = if (quiet) POLL_MS else minOf(POLL_MS, QUIET_MS - quietFor).coerceAtLeast(MIN_SLEEP_MS)
             prev = cur
         }

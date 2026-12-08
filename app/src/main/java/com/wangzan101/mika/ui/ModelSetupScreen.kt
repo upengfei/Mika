@@ -1,5 +1,6 @@
 package com.wangzan101.mika.ui
 
+import com.wangzan101.mika.ui.components.PageIntro
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -249,6 +250,7 @@ fun ModelSetupScreen(
                     setModelContext = vm::setModelContext,
                 ),
                 onBack,
+                modelTransfer = { ModelConfigTransfer(store, canExport = ui.providers.isNotEmpty()) },
             )
         }
     }
@@ -312,7 +314,10 @@ class ModelSetupActions(
  * 所以设置里进来只有返回;上手时底部留「下一步」,键盘弹出时藏起来,把地方让给表单。
  */
 @Composable
-fun ModelSetupContent(ui: ModelSetupUi, onboarding: Boolean, actions: ModelSetupActions, onBack: () -> Unit) {
+fun ModelSetupContent(
+    ui: ModelSetupUi, onboarding: Boolean, actions: ModelSetupActions, onBack: () -> Unit,
+    modelTransfer: (@Composable () -> Unit)? = null,
+) {
     val c = MikaTheme.colors
     // 表单收起(测试通过存好了,或取消)后页面上没有要打字的地方,顺手收起键盘
     val focus = LocalFocusManager.current
@@ -328,6 +333,8 @@ fun ModelSetupContent(ui: ModelSetupUi, onboarding: Boolean, actions: ModelSetup
                         fontSize = 14.5.sp, lineHeight = 23.sp, color = c.ink2,
                     )
                 }
+                if (!onboarding) PageIntro(stringResource(R.string.shike_intro_models))
+                modelTransfer?.invoke()
                 // 上手时先连服务商再选模型;设置里先看用途
                 if (onboarding) {
                     ProvidersSection(ui, actions)

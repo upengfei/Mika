@@ -1,0 +1,14 @@
+<resources>
+    <string name="shike_logo_group" translatable="false">自定义图标</string>
+    <string name="shike_logo_note" translatable="false">用于应用内和悬浮胶囊。图片将居中裁成正方形。</string>
+    <string name="shike_logo_reset" translatable="false">恢复默认图标</string>
+    <string name="shike_logo_failed" translatable="false">无法使用这张图片，当前图标已保留</string>
+    <string name="shike_capsule_shortcuts" translatable="false">展开快捷入口</string>
+    <string name="shike_capsule_close_shortcuts" translatable="false">收起快捷入口</string>
+    <string name="shike_capsule_chat" translatable="false">继续对话</string>
+    <string name="shike_capsule_status" translatable="false">查看任务</string>
+    <string name="shike_capsule_capture" translatable="false">截屏提问</string>
+    <string name="shike_capsule_new_chat" translatable="false">新建对话</string>
+    <string name="shike_capsule_voice" translatable="false">语音输入</string>
+    <string name="shike_capsule_result" translatable="false">查看结果</string>
+</resources>

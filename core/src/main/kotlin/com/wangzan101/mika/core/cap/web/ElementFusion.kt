@@ -1,5 +1,7 @@
 package com.wangzan101.mika.core.cap.web
 
+import com.wangzan101.mika.core.model.takeWhole
+
 import com.wangzan101.mika.core.uistate.UiElement
 import com.wangzan101.mika.core.uistate.UiStates
 import com.wangzan101.mika.core.uistate.normalize
@@ -371,7 +373,7 @@ object ElementFusion {
 
     private fun cut(s: String): String {
         val c = s.replace(Regex("\\s+"), " ").trim()
-        return if (c.length > NAME_CHARS) c.substring(0, NAME_CHARS) else c
+        return c.takeWhole(NAME_CHARS)
     }
 
     private data class Rect(val l: Double, val t: Double, val r: Double, val b: Double) {

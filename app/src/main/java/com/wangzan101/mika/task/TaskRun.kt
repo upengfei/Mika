@@ -188,6 +188,11 @@ class TaskRun(
     val parallel: Boolean = false,
 ) {
     internal var provenance = RunProvenance()
+    /**
+     * 创建(入队)时这个对话的持久代次,和运行账本里存的是同一份;收尾写回带上它,
+     * 对话在收尾前被删了(代次已加一)的那一轮就写不回来。
+     */
+    @Volatile internal var conversationEpoch: Long = 0L
     internal var triggerWindowKey: String? = null
     internal var triggerActionGoal: String? = null
     /** 条件检查运行时用户写的条件原文;对话和通知显示它,不显示生成的检查目标 [goal]。 */
@@ -814,10 +819,11 @@ class TaskRun(
                     notOpened = muter::notOpened,
                     appAccess = appAccess,
                     testLaunchTarget = authorizedTestTarget,
+                    scheduledTest = scheduledCase != null,
                 )
                 val side0 = PhoneSide(shell, a11y, screen, agentDisplay, muter)
                 phone = side0
-                watchTarget(side0, states)
+                watchTarget(side0, states, watchUserMoves = authorizedTestTarget == null)
                 return screen
             }
             val phoneScreen = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
@@ -837,6 +843,10 @@ class TaskRun(
                 onlyPackage = authorizedTestTarget,
                 testWindows = { phone?.screen?.testAppWindows().orEmpty() },
                 topTestTaskMatches = { phone?.screen?.topTestTaskMatches() == true },
+                recoverTestWindow = {
+                    states.refresh()
+                    if (shellUp.value && !states.locked.value) phone?.screen?.recoverTestWindow() == true else false
+                },
                 onTargetWait = { progress ->
                     val current = _state.value as? TaskState.Running
                     if (progress != null && current != null) {
@@ -870,17 +880,25 @@ class TaskRun(
             }
             val taskGate = TaskGate(states.locked, shellUp,
                 refreshLocked = states::refresh,
+                resumeTimeoutMs = TaskGate.UNATTENDED_RESUME_TIMEOUT_MS.takeIf { provenance.origin == RunOrigin.Trigger },
                 unattendedUnlock = unlockAuthorized?.let { authorized ->
                     {
-                        val result = app.deviceAccess.access.unlock(authorized)
-                        states.refresh()
-                        Log.i(TAG, "${provenance.origin} unlock finished: ${result.status}")
-                        result.status
+                        if (AccessibilityRepair.awaitService(ScreenAccessibility.instance,
+                                phoneServices.recovery.accessibilityRepair.phase, A11Y_WAIT_MS) == null) {
+                            states.refresh()
+                            "accessibility_unavailable"
+                        } else {
+                            val result = app.deviceAccess.access.unlock(authorized)
+                            states.refresh()
+                            Log.i(TAG, "${provenance.origin} unlock finished: ${result.status}")
+                            result.status
+                        }
                     }
                 },
                 unlockFailureMessage = {
                     tr(if (provenance.origin == RunOrigin.Channel) R.string.wechat_unlock_failed else R.string.trigger_unlock_failed)
                 },
+                pauseForUserActivity = authorizedTestTarget == null,
             ) {
                 val t = phone?.screen?.target?.value
                 t != null && t.taskId >= 0 && moveBackToAgent(t.taskId)
@@ -1052,8 +1070,10 @@ class TaskRun(
                 // 工作区 = 对话:同一对话的追问接着用上一轮的文件,不同对话互不可见
                 sandbox = sandbox, workspace = { conversationId },
                 deviceFiles = if (provenance.origin == RunOrigin.Ui && !conditionCheck && FeatureFlags.get(service).deviceFiles()) {
-                    AndroidDeviceFiles(phoneServices.hub, com.wangzan101.mika.cap.sandbox.SandboxDirs(service), sandbox,
+                    val dirs = com.wangzan101.mika.cap.sandbox.SandboxDirs(service)
+                    val files = AndroidDeviceFiles(phoneServices.hub, dirs, sandbox,
                         com.wangzan101.mika.settings.DeviceDirectoryStore.get(service), DeviceImportStore.get(service))
+                    DevicePhotoAlbum(service, dirs, sandbox, files)
                 } else null,
                 onSandboxCommand = { sandboxNote(StatusCopy.sandboxCommand(it, sandboxOnline())) },
                 onSandboxProgress = { sandboxNote(StatusCopy.sandboxProgress(it, sandboxOnline())) },
@@ -1265,7 +1285,9 @@ class TaskRun(
             suspend fun executeAndVerify(): TaskState {
                 val executed = agent.run(runSpec, inbox)
                 if (fastReplay?.accepted === executed) return executed
-                return TestReplayRuntime.verify(service, goal, executed, tools, sink, model, vision)
+                return TestReplayRuntime.verify(service, goal, executed, tools, sink, model, vision,
+                    explorationStep = activities.value.maxOfOrNull { it.step } ?: 0,
+                    onExplorationIssue = liveEvents::event)
             }
             val end = if (BuildConfig.BUILD_TYPE == "workspace") MpRunCosts.measure("execution", tally, write = { sink.event(it) }) {
                 executeAndVerify()
@@ -1367,7 +1389,7 @@ class TaskRun(
      * Mika 屏上冒出别的 App(从目标 App 里点开的、另一份顶上来的)也是第一次看到就静;静音按「包 + 用户」,另一份单独静。
      * 用户接管期间屏上的事归用户,不去静。
      */
-    private fun watchTarget(p: PhoneSide, states: DeviceStateWatcher) {
+    private fun watchTarget(p: PhoneSide, states: DeviceStateWatcher, watchUserMoves: Boolean) {
         val side = sideScope ?: return
         side.launch(Dispatchers.IO) {
             p.screen.foregroundApps().collect { t ->
@@ -1389,7 +1411,7 @@ class TaskRun(
                 if (handoverRef?.handedOver != true) p.audio.opened(t.packageName, copyUser(t.userId))
                 // 有目标 App 就说明 launch_app 已经建好了屏
                 val displayId = p.display.current?.displayId
-                if (t.taskId >= 0 && displayId != null) {
+                if (watchUserMoves && t.taskId >= 0 && displayId != null) {
                     states.taskMovedAway(displayId, t.taskId).collect {
                         // 用户点「我来处理」后 App 本来就该在主屏
                         if (handoverRef?.handedOver == true) return@collect

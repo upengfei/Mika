@@ -13,6 +13,7 @@ class ChatEmptyStatePolicyTest {
     @Test
     fun starterExamplesRemainForAnUntouchedNewConversation() {
         assertTrue(shouldShowChatEmptyState(hasNoExchanges = true, hasBlockedState = false, input = "  "))
+        assertFalse(shouldShowChatEmptyState(hasNoExchanges = true, hasBlockedState = false, input = "  ", composerFocused = true))
     }
 
     @Test

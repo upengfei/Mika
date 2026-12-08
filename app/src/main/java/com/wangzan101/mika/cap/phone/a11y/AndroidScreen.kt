@@ -1,5 +1,6 @@
 package com.wangzan101.mika.cap.phone.a11y
 
+import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.access.recordTestActionDispatch
 
 import android.accounts.AccountManager
@@ -133,6 +134,7 @@ class AndroidScreen(
     private val awaitApp: suspend (packageName: String, user: Int?, timeoutMs: Long, free: suspend () -> Boolean) -> AppWait =
         { _, _, _, _ -> AppWait.Unsupported },
     private val testLaunchTarget: String? = null,
+    private val scheduledTest: Boolean = false,
 ) : ScreenPort {
     /** 屏还没建时为 -1;只在确认屏已建好之后用。 */
     private val displayId get() = display.current?.displayId ?: -1
@@ -395,6 +397,14 @@ class AndroidScreen(
         (!node.secret && (node.text?.contains(text, true) == true || node.description?.contains(text, true) == true)) ||
             node.children.any { containsText(it, text) }
 
+    override fun transientMessages(): Flow<ScreenEvent> = a11y.eventsFor(displayId).mapNotNull { event ->
+        val toast = event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+            event.className?.toString()?.endsWith("Toast") == true
+        if (!toast && event.eventType != AccessibilityEvent.TYPE_ANNOUNCEMENT) return@mapNotNull null
+        val text = event.text.joinToString(" ").trim().take(600)
+        if (text.isBlank()) null else ScreenEvent(if (toast) "toast" else "announcement", event.packageName?.toString(), text)
+    }
+
     override suspend fun nextEvent(kind: String, packageName: String?, timeoutMs: Long): ScreenEvent? = withContext(Dispatchers.IO) {
         if (kind == "notification") return@withContext withTimeoutOrNull(timeoutMs) {
             a11y.notificationEvents().first { packageName == null || it.packageName == packageName }
@@ -440,12 +450,48 @@ class AndroidScreen(
 
     private var testLoginSubmitted = false
 
+    private fun centerOf(node: AccessibilityNodeInfo): Pair<Int, Int>? {
+        val rect = Rect().also(node::getBoundsInScreen)
+        if (!rect.intersect(0, 0, screenWidth, screenHeight) || rect.isEmpty) return null
+        return rect.centerX() to rect.centerY()
+    }
+
+    private suspend fun tapTestButton(node: AccessibilityNodeInfo, login: Boolean, relocatedTo: String? = null): ActionResult {
+        val pkg = checkNotNull(testLaunchTarget)
+        val point = centerOf(node) ?: return ActionResult.Failed("ref_expired")
+        val (x, y) = point
+        val label = ScreenReader.labelOf(node)
+        val resourceId = node.viewIdResourceName
+        if (login && testLoginSubmitted) return loginTapBlocked()
+        fun freshButton(): AccessibilityNodeInfo? {
+            if (handedOver() || !node.refresh() || !node.isVisibleToUser || !isClickableTarget(node) ||
+                node.packageName?.toString() != pkg || centerOf(node) != point ||
+                ScreenReader.labelOf(node) != label || node.viewIdResourceName != resourceId) return null
+            val top = ScreenReader.contentWindows(windows()).firstOrNull {
+                Rect().also(it::getBoundsInScreen).contains(x, y)
+            }
+            if (top?.id != node.windowId || imeBounds()?.contains(x, y) == true) return null
+            return node
+        }
+        var retried = false
+        val result = verified(relocatedTo = relocatedTo, fallback = { event ->
+            if (freshButton() == null) false else {
+                event.mark()
+                touch(point).also { retried = it }
+            }
+        }, retryTestButton = true, onSent = { noteTapSent(login) }, spot = point) {
+            if (freshButton() == null) false else touch(point)
+        }
+        return if (retried && result is ActionResult.Ok) result.copy(
+            centerRetried = true, hint = "已在同一按钮中心补点一次，请读取页面核查结果。"
+        ) else result
+    }
+
     private fun loginTapBlocked() = ActionResult.Failed("login_already_submitted", hint = "本次测试已发送登录，先读取目标页面核查结果。")
 
     private suspend fun noteTapSent(login: Boolean) {
         if (testLaunchTarget == null) return
         if (login) testLoginSubmitted = true
-        recordTestActionDispatch()
     }
 
     private fun testLoginAt(x: Int, y: Int): Boolean = testLaunchTarget != null && read().entries.any { entry ->
@@ -462,18 +508,23 @@ class AndroidScreen(
             ClickFallback.isLogin(ScreenReader.labelOf(it), it.viewIdResourceName)
         }
         if (login && testLoginSubmitted) return@withContext loginTapBlocked()
+        if (testLaunchTarget != null && target != null && listOf(node, target).any {
+                ClickFallback.testCenterRetry(ScreenReader.labelOf(it), target.viewIdResourceName ?: it.viewIdResourceName)
+            }) {
+            return@withContext tapTestButton(target, login, relocatedTo)
+        }
         val onSent: suspend () -> Unit = { noteTapSent(login) }
-        val rect = Rect().also(node::getBoundsInScreen)
+        val center = centerOf(target ?: node) ?: return@withContext ActionResult.Failed("ref_expired")
         val touchFallback: suspend (EventClock) -> Boolean = { clock ->
             clock.mark()
-            touch(pacing.within(rect.left, rect.top, rect.right, rect.bottom))
+            touch(center)
         }
-        if (target == null) return@withContext verified(relocatedTo = relocatedTo, onSent = onSent) {
-            touch(pacing.within(rect.left, rect.top, rect.right, rect.bottom))
+        if (target == null) return@withContext verified(relocatedTo = relocatedTo, onSent = onSent, spot = center) {
+            touch(center)
         }
         val outward = ClickFallback.mayBeOutward(ScreenReader.labelOf(node), node.viewIdResourceName) ||
             ClickFallback.mayBeOutward(ScreenReader.labelOf(target), target.viewIdResourceName)
-        verified(relocatedTo = relocatedTo, fallback = touchFallback, retryWhenUnchanged = !outward, onSent = onSent) {
+        verified(relocatedTo = relocatedTo, fallback = touchFallback, retryWhenUnchanged = !outward, onSent = onSent, spot = center) {
             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
         }
     }
@@ -482,8 +533,13 @@ class AndroidScreen(
         if (!hasDisplay) return@withContext NO_APP_OPEN
         val login = testLoginAt(x, y)
         if (login && testLoginSubmitted) return@withContext loginTapBlocked()
+        if (testLaunchTarget != null) {
+            val button = nodeAt(x, y, testButton = true)
+            if (button != null) return@withContext tapTestButton(button,
+                login || ClickFallback.isLogin(ScreenReader.labelOf(button), button.viewIdResourceName))
+        }
         verified(fallback = { clock -> clickNodeAt(x, y, clock) }, retryWhenUnchanged = !login,
-            onSent = { noteTapSent(login) }) { tapAt(x, y) }
+            onSent = { noteTapSent(login) }, spot = x to y) { tapAt(x, y) }
     }
 
     override suspend fun doubleTapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.IO) {
@@ -568,7 +624,7 @@ class AndroidScreen(
 
     override suspend fun back(): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
-        verified(onSent = { recordTestActionDispatch() }) { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
+        verified { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
     }
 
     override suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.IO) {
@@ -1222,6 +1278,27 @@ class AndroidScreen(
         return other >= 0 && other != display.current?.displayId
     }
 
+    /** 目标离开虚拟屏时只查任务归属。读屏与操作仍留在这次运行的虚拟屏。 */
+    internal suspend fun recoverTestWindow(): Boolean {
+        val tracked = target.value ?: return false
+        if (tracked.packageName != testLaunchTarget || !hasDisplay || handedOver() || userPick.value != null) return false
+        return recoverTestWindow(tracked.packageName, tracked.userId, tracked.taskId)
+    }
+
+    private suspend fun recoverTestWindow(packageName: String, userId: Int, taskId: Int? = null,
+        moveAllowed: Boolean = true): Boolean = withContext(Dispatchers.IO) {
+        if (packageName != testLaunchTarget || userId < 0 || !hasDisplay || handedOver()) return@withContext false
+        appAccess.current().denial(packageName)?.let { throw it }
+        val mainTask = taskId ?: shell.topTaskId(Display.DEFAULT_DISPLAY)
+        if (mainTask < 0 || shell.displayOfTask(mainTask) != Display.DEFAULT_DISPLAY ||
+            shell.packageOfTask(mainTask) != packageName || shell.userOfTask(mainTask) != userId) return@withContext false
+        if (scheduledTest) throw AppAccessDenied(AppAccessDenied.TEST_TARGET_ON_MAIN, packageName)
+        if (!moveAllowed) return@withContext false
+        val destination = displayId
+        frameGuardSince = System.nanoTime()
+        shell.moveTask(mainTask, destination)
+    }
+
     /** [openApp] / [openAppCopy] 的共同部分;[user] 为空是本来那份。 */
     private suspend fun open(packageName: String, user: Int?, cold: Boolean): ActionResult = withContext(Dispatchers.IO) {
         // 同一个 App 不能同时在两块屏上:系统会把整个任务挪过来,等于从另一个任务手里抢走它。装了两份的,两份各算各的
@@ -1242,6 +1319,14 @@ class AndroidScreen(
             else -> shell.startApp(id, packageName)
         }
         var code = launch()
+        if (code == ShellService.START_IN_USE_ON_MAIN && packageName == testLaunchTarget) {
+            if (scheduledTest) {
+                notOpened(packageName, user)
+                if (launchWatch != null && watch === launchWatch) watch = null
+                throw AppAccessDenied(AppAccessDenied.TEST_TARGET_ON_MAIN, packageName)
+            }
+            if (recoverTestWindow(packageName, user ?: myUser, moveAllowed = !cold)) code = ShellService.START_OK
+        }
         val retryUntil = SystemClock.uptimeMillis() + IN_USE_RETRY_MS
         while (code == ShellService.START_IN_USE_ON_MAIN && SystemClock.uptimeMillis() < retryUntil) {
             delay(IN_USE_POLL_MS)
@@ -1721,12 +1806,18 @@ class AndroidScreen(
         relocatedTo: String? = null,
         fallback: (suspend (EventClock) -> Boolean)? = null,
         retryWhenUnchanged: Boolean = true,
+        retryTestButton: Boolean = false,
         onSent: (suspend () -> Unit)? = null,
+        /** 这一下落在屏幕上的位置;粗格子判「没变」后再比它周围的一小块画面。 */
+        spot: Pair<Int, Int>? = null,
         action: suspend () -> Boolean,
     ): ActionResult {
         lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", hintLateSpill(it.opened)) }
         val beforeTree = treeHash()
         val beforeFrame = frameSignature()
+        val beforeSpot = spot?.let { (x, y) -> spotSignature(x, y) }
+        val spotChanged: (suspend () -> Boolean)? =
+            if (spot != null && beforeSpot != null) ({ spotSettled(beforeSpot, spot) }) else null
         // 只有可能补点的动作才需要在动作前记住前台包名和输入法边界,其余动作不白读两次窗口
         val backup = fallback?.takeIf { retryWhenUnchanged }
         val beforePkg = backup?.let { ScreenReader.topPackage(windows()) }
@@ -1734,20 +1825,24 @@ class AndroidScreen(
         val w = armSpillWatch()
         val changed = withEventClock { clock ->
             clock.mark()
+            val uiResponses = clock.responses()
             if (action()) {
+                if (testLaunchTarget != null) recordTestActionDispatch()
                 onSent?.invoke()
                 val retry: (suspend () -> Boolean)? = if (backup != null) {
                     {
                         if (!handedOver() && ScreenReader.topPackage(windows()) == beforePkg && imeBounds() == beforeIme) {
-                            backup(clock)
+                            backup(clock).also { if (it && testLaunchTarget != null) recordTestActionDispatch() }
                         } else false
                     }
                 } else null
-                awaitChange(clock, beforeTree, beforeFrame, retry)
+                awaitChange(clock, beforeTree, beforeFrame, retry, retryTestButton,
+                    responseObserved = { retryTestButton && clock.responses() != uiResponses }, spotChanged = spotChanged)
             } else if (fallback != null) {
                 if (fallback(clock)) {
+                    if (testLaunchTarget != null) recordTestActionDispatch()
                     onSent?.invoke()
-                    awaitChange(clock, beforeTree, beforeFrame)
+                    awaitChange(clock, beforeTree, beforeFrame, spotChanged = spotChanged)
                 } else null
             } else {
                 null
@@ -2128,6 +2223,9 @@ class AndroidScreen(
         beforeTree: Long,
         beforeFrame: IntArray?,
         fallback: (suspend () -> Boolean)? = null,
+        retryTestButton: Boolean = false,
+        responseObserved: () -> Boolean = { false },
+        spotChanged: (suspend () -> Boolean)? = null,
     ): Boolean =
         ChangeWait.awaitStableChange(
             now = SystemClock::uptimeMillis,
@@ -2137,6 +2235,10 @@ class AndroidScreen(
             treeChanged = { treeHash() != beforeTree },
             beforeFrame = beforeFrame,
             fallback = fallback,
+            probeMs = if (retryTestButton) ChangeWait.CAP_MS else ChangeWait.PROBE_MS,
+            requireVisualEvidence = retryTestButton,
+            responseObserved = responseObserved,
+            spotChanged = spotChanged,
         )
 
     /** 前台不是目标 App、也不是它调起的系统页面或系统选择器时,返回当前前台包名及是否由目标 App 打开。 */
@@ -2345,18 +2447,24 @@ class AndroidScreen(
 
     /** 坐标点击无反应时,反查该点处最小的可点控件改走无障碍点击;命中对外/不可逆按钮或大容器时不补点。 */
     private fun clickNodeAt(x: Int, y: Int, clock: EventClock): Boolean {
-        if (!hasDisplay || handedOver() || imeBounds()?.contains(x, y) == true) return false
+        val picked = nodeAt(x, y, testButton = false) ?: return false
+        clock.mark()
+        return picked.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+    }
+
+    private fun nodeAt(x: Int, y: Int, testButton: Boolean): AccessibilityNodeInfo? {
+        if (!hasDisplay || handedOver() || imeBounds()?.contains(x, y) == true) return null
         val window = ScreenReader.contentWindows(windows()).firstOrNull {
             Rect().also(it::getBoundsInScreen).contains(x, y)
-        }?.takeIf { it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return false
+        }?.takeIf { it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
         val entries = ScreenReader.read(listOf(window), screenWidth, screenHeight).entries
         val rect = Rect()
         val hitEntries = entries.filter { entry ->
             entry.node.getBoundsInScreen(rect)
             rect.intersect(0, 0, screenWidth, screenHeight) && rect.contains(x, y)
         }
-        if (hitEntries.isEmpty()) return false
-        if (hitEntries.any { ClickFallback.mayBeOutward(it.element.name, it.locator.resourceId, clickable = it.element.clickable) }) return false
+        if (hitEntries.isEmpty()) return null
+        if (!testButton && hitEntries.any { ClickFallback.mayBeOutward(it.element.name, it.locator.resourceId, clickable = it.element.clickable) }) return null
         val seen = HashSet<AccessibilityNodeInfo>()
         val candidates = mutableListOf<ClickFallback.Candidate<AccessibilityNodeInfo>>()
         for (entry in hitEntries) {
@@ -2373,9 +2481,10 @@ class AndroidScreen(
                 webView = target.className == WEB_VIEW,
             )
         }
-        val picked = ClickFallback.pickTarget(x, y, screenWidth, screenHeight, candidates) ?: return false
-        clock.mark()
-        return picked.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        return ClickFallback.pickTarget(x, y, screenWidth, screenHeight, candidates) {
+            if (testButton) ClickFallback.testCenterRetry(it.label, it.resourceId)
+            else !ClickFallback.mayBeOutward(it.label, it.resourceId)
+        }
     }
 
     /** 优先对节点(或最近的可点祖先)发点击;不行再在其中心做手势,最后注入触摸。 */
@@ -2522,6 +2631,24 @@ class AndroidScreen(
         return runCatching { FrameMath.lumaGrid(bmp.width, bmp.height, bmp::getPixel) }.getOrNull()
     }
 
+    /** 屏幕上 (x, y) 周围那一小块画面(预览帧比屏幕小,位置按比例换算);没有画面时为 null。 */
+    private fun spotSignature(x: Int, y: Int): IntArray? {
+        val bmp = display.current?.frames?.value ?: return null
+        if (bmp.width <= 1 || bmp.height <= 1 || screenWidth <= 0 || screenHeight <= 0) return null
+        return runCatching {
+            FrameMath.spot(bmp.width, bmp.height, bmp::getPixel, x * bmp.width / screenWidth, y * bmp.height / screenHeight)
+        }.getOrNull()
+    }
+
+    /** 动作后隔 [SPOT_SETTLE_MS] 的两次取样都和动作前不同、两次之间又一样:变化留下来了。 */
+    private suspend fun spotSettled(before: IntArray, at: Pair<Int, Int>): Boolean {
+        val first = spotSignature(at.first, at.second) ?: return false
+        if (!FrameMath.spotDiffers(before, first)) return false
+        delay(SPOT_SETTLE_MS)
+        val second = spotSignature(at.first, at.second) ?: return false
+        return FrameMath.spotSettled(before, first, second)
+    }
+
     /** 画面是否全黑;安全窗口和虚拟屏合成失败都可能产生这种帧,不能单靠它判原因。 */
     private fun frameBlack(): Boolean? {
         val bmp = display.current?.frames?.value ?: return null
@@ -2533,8 +2660,14 @@ class AndroidScreen(
     /** 记录这块屏上最近一次界面事件的时间。 */
     private class EventClock {
         private val last = AtomicLong(SystemClock.uptimeMillis())
+        private val responseEvents = AtomicLong()
         fun mark() = last.set(SystemClock.uptimeMillis())
         fun quietForMs() = SystemClock.uptimeMillis() - last.get()
+        fun responses() = responseEvents.get()
+        fun observe(event: AccessibilityEvent) {
+            mark()
+            if (event.eventType and RESPONSE_EVENTS != 0) responseEvents.incrementAndGet()
+        }
 
         /** 等到连续 [quietMs] 没有界面事件;[capMs] 内等到返回 true。 */
         suspend fun awaitQuiet(quietMs: Long, capMs: Long): Boolean {
@@ -2553,7 +2686,7 @@ class AndroidScreen(
     private suspend fun <T> withEventClock(block: suspend (EventClock) -> T): T = coroutineScope {
         val clock = EventClock()
         val job = launch(start = CoroutineStart.UNDISPATCHED) {
-            a11y.eventsFor(displayId).collect { if (it.eventType and IGNORED_EVENTS == 0) clock.mark() }
+            a11y.eventsFor(displayId).collect { if (it.eventType and IGNORED_EVENTS == 0) clock.observe(it) }
         }
         try {
             block(clock)
@@ -2596,6 +2729,9 @@ class AndroidScreen(
         val IN_USE_BY_OTHER = ActionResult.Failed(APP_IN_USE_BY_OTHER_TASK)
 
         const val QUIET_MS = 500L
+
+        /** 判点击处的小变化时两次取样隔这么久:光标闪烁的半周期约 500 毫秒,这样两次多半落在相反的相位上。 */
+        const val SPOT_SETTLE_MS = 450L
 
         /** 停留里轻轻滚的那块可滚动内容至少占屏幕这么大。 */
         const val IDLE_MIN_AREA = 0.5
@@ -2644,6 +2780,10 @@ class AndroidScreen(
         const val MAX_ANCESTORS = 8
 
         // 悬停、触摸探索、手势识别、无障碍焦点这些不是界面内容的变化
+        const val RESPONSE_EVENTS = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOWS_CHANGED or
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED or
+            AccessibilityEvent.TYPE_VIEW_SCROLLED or AccessibilityEvent.TYPE_ANNOUNCEMENT
+
         const val IGNORED_EVENTS = AccessibilityEvent.TYPE_VIEW_HOVER_ENTER or AccessibilityEvent.TYPE_VIEW_HOVER_EXIT or
             AccessibilityEvent.TYPE_TOUCH_EXPLORATION_GESTURE_START or AccessibilityEvent.TYPE_TOUCH_EXPLORATION_GESTURE_END or
             AccessibilityEvent.TYPE_GESTURE_DETECTION_START or AccessibilityEvent.TYPE_GESTURE_DETECTION_END or

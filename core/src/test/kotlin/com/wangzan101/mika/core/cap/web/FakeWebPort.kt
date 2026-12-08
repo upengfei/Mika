@@ -109,7 +109,10 @@ class FakeWebPort : WebPort {
         if (!downloadsAvailable) throw UnsupportedOperationException("downloads")
         return downloadList
     }
+    /** 最近一次 upload 收到的 snapshotId:核对稳定编号是否已换回端口那一屏。 */
+    var uploadSnapshotId: String? = null
     override suspend fun upload(ref: String, snapshotId: String, paths: List<String>): ActionResult {
+        uploadSnapshotId = snapshotId
         calls += "upload $ref ${paths.joinToString(",")}"; return result
     }
     override suspend fun historyBack(): ActionResult { calls += "historyBack"; return result }

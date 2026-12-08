@@ -4,6 +4,7 @@ import android.os.Build
 import android.util.Log
 import android.view.KeyEvent
 import com.wangzan101.mika.core.cap.web.cdp.CdpGeometry
+import com.wangzan101.mika.core.cap.web.segment
 import com.wangzan101.mika.core.uistate.CdpKeys
 import com.wangzan101.mika.core.cap.web.cdp.CdpSession
 import com.wangzan101.mika.core.cap.web.cdp.CdpTimeoutException
@@ -784,11 +785,10 @@ class WebScreen(
             val status = tab.httpErrorStatus
             val pageUrl = d.url.ifEmpty { url(tab).orEmpty() }
             val check = WebBarrier.classify(PageDigest.barrierFacts(d, status, WebUrlPolicy.host(pageUrl)))
-            val start = req.offset.coerceIn(0, r.text.length)
-            val end = min(r.text.length, start + req.maxChars)
+            val seg = req.segment(r.text)
             return PageText(
-                url = pageUrl, title = d.title, text = r.text.substring(start, end), links = r.links, images = d.images,
-                truncated = end < r.text.length, nextOffset = end.takeIf { it < r.text.length },
+                url = pageUrl, title = d.title, text = seg.text, links = r.links, images = d.images,
+                truncated = seg.truncated, nextOffset = seg.nextOffset,
                 quality = PageDigest.quality(d, r, check, status),
             )
         } finally {
@@ -812,16 +812,17 @@ class WebScreen(
             val tab = withContext(Dispatchers.Main) { pool.openBackground(task, host.width, host.height) }
             fun failed(error: String) = PageText(url, "", "", emptyList(), emptyList(), false, null, netError = error)
             try {
-                tab.load(url, NAVIGATE_TIMEOUT_MS)
+                var loaded = tab.load(url, NAVIGATE_TIMEOUT_MS, bypassCache = true)
                 if (!tab.crashed && tab.mainFrameError?.contains(CLEARTEXT) == true && url.startsWith("http://", ignoreCase = true)) {
-                    tab.load("https://" + url.substring("http://".length), NAVIGATE_TIMEOUT_MS)
+                    loaded = tab.load("https://" + url.substring("http://".length), NAVIGATE_TIMEOUT_MS, bypassCache = true)
                 }
                 when {
                     tab.crashed -> failed(BACKGROUND_CRASHED)
                     tab.loadBecameDownload -> failed(BACKGROUND_DOWNLOAD)
                     tab.mainFrameError != null -> failed(tab.mainFrameError!!)
+                    !loaded && !tab.lastLoadFinished -> failed("page_not_loaded")
                     else -> {
-                        if (tab.lastLoadFinished) awaitQuiet(tab, QUIET_MS, CAP_MS)
+                        awaitQuiet(tab, QUIET_MS, CAP_MS)
                         // 和读当前标签同一道关:页面弹着 JS 对话框时不读(页面脚本此时不回话);临时标签马上就关,如实说
                         try { dialogGuard(tab); digestTab(tab, req) } catch (e: WebTabCrashed) { failed(BACKGROUND_CRASHED) } catch (e: WebDialogOpen) { failed(BACKGROUND_DIALOG) }
                     }

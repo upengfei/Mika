@@ -318,6 +318,32 @@ class ChatViewModelTest {
         assertTrue(vm.ui.value.attachments.isEmpty())
     }
 
+    @Test fun photoIsCopiedToNewConversationBeforeSending() = runTest {
+        val imports = mutableListOf<Pair<String, List<String>>>()
+        val vm = ChatViewModel(backgroundScope, state, stage, actions, ConversationStore(tmp.newFolder()),
+            sandboxReady = MutableStateFlow(true), importAttachments = { id, uris ->
+                imports += id to uris
+                com.wangzan101.mika.cap.sandbox.ImportResult(listOf("/workspace/inbox/photo.jpg" to 42L), emptyList())
+            })
+        runCurrent()
+
+        val uri = "content://media/external/images/media/7"
+        vm.copyPickedAttachments(listOf(uri), vm.ui.value.conversationId)
+        runCurrent()
+
+        val id = requireNotNull(vm.ui.value.conversationId)
+        assertEquals(listOf(id to listOf(uri)), imports)
+        val item = vm.ui.value.attachments.single()
+        assertEquals(uri, item.uri)
+        assertEquals(id, item.workspaceConversationId)
+        assertEquals("/workspace/inbox/photo.jpg", item.workspacePath)
+        assertTrue(item.photo)
+
+        vm.copyPickedAttachments(listOf(uri), id)
+        runCurrent()
+        assertEquals(1, imports.size)
+    }
+
     @Test fun deviceImportKeepsOriginalDraftAndReportsPartialFailure() = runTest {
         val gate = CompletableDeferred<Unit>()
         val vm = ChatViewModel(backgroundScope, state, stage, actions, ConversationStore(tmp.newFolder()),

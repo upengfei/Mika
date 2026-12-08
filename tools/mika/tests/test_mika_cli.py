@@ -607,6 +607,41 @@ else:
             module.Adb("/other/adb").start_server()
             self.assertEqual(2, run.call_count)
 
+    def test_screen_uses_selected_adb_server_and_device_without_connecting_task_api(self):
+        module = load_cli()
+        package = "com.wangzan101.mika.test.preview"
+        calls = []
+
+        def adb_call(argv, **kwargs):
+            calls.append(argv)
+            args = argv[3:]
+            if args == ["start-server"]:
+                return subprocess.CompletedProcess(argv, 0)
+            if args in (["devices"], ["-s", "phone-a", "devices"]):
+                stdout = "List of devices attached\nphone-a\tdevice\n"
+            elif args == ["-s", "phone-a", "get-state"]:
+                stdout = "device"
+            elif args == ["-s", "phone-a", "shell", "pm", "list", "packages", "com.wangzan101.mika.test"]:
+                stdout = "package:" + package
+            elif args == ["-s", "phone-a", "shell", "pm", "path", package]:
+                stdout = "package:/data/app/base.apk"
+            else:
+                self.assertEqual(["-s", "phone-a", "exec-out"], args[:3])
+                self.assertIn(module.SCREEN_INSPECT, args[3])
+                stdout = json.dumps({"status": "ok", "accessibility_services_suppressed": False,
+                                     "windows": [{"display_id": 3}]})
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout)
+
+        args = module.parser("shike").parse_args(["screen", "--device", "phone-a", "--adb-server-port", "5038"])
+        args.command_name = "shike"
+        args.url = args.token_file = None
+        args.adb = "adb"
+        with patch.object(module.subprocess, "run", side_effect=adb_call):
+            result = module.inspect_screen(args)
+        self.assertEqual(result["package"], package)
+        self.assertEqual(result["windows"], [{"display_id": 3}])
+        self.assertTrue(all(call[:3] == ["adb", "-P", "5038"] for call in calls))
+
     def test_skill_copy_runs_without_original_repository(self):
         copied = self.directory / "installed-skill"
         shutil.copytree(SKILL, copied, ignore=shutil.ignore_patterns("__pycache__", "*.egg-info", "build"))

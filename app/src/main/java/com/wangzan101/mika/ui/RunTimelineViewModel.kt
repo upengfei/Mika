@@ -1,10 +1,12 @@
 package com.wangzan101.mika.ui
 
 import com.wangzan101.mika.R
+import com.wangzan101.mika.core.model.takeWhole
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.record.RunMetrics
 import com.wangzan101.mika.record.RunStore
+import com.wangzan101.mika.testworkspace.TestReportCopy
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -35,6 +37,7 @@ data class TimelineActivity(
     val effect: String?,
     val count: Int = 1,
     val obsIds: List<Int> = emptyList(),
+    val callId: String? = null,
 )
 
 /** 已记录的耗时。批量/脚本的子动作包含在外层工具耗时里，只计一次。 */
@@ -50,6 +53,13 @@ data class StepTiming(
  * 时间线的一行。[said] 是模型这一步说的话(截到 80 字),[tool] 是工具的中文说法,
  * [detail] 是参数里最能说明对象的那一个(记录里已脱敏,原样显示),[screenshotId] 是这一步存下的画面。
  */
+data class TimelineOperation(
+    val label: String,
+    val result: String,
+    val durationMs: Long?,
+    val check: RunEvent.ActionVerification? = null,
+)
+
 data class TimelineStep(
     val step: Int,
     val said: String,
@@ -61,6 +71,9 @@ data class TimelineStep(
     val activities: List<TimelineActivity> = emptyList(),
     val timing: StepTiming = StepTiming(),
     val screenshotBeforeAction: Boolean = false,
+    val operations: List<TimelineOperation> = emptyList(),
+    val assertions: List<RunEvent.AssertionStep> = emptyList(),
+    val visualChecks: List<RunEvent.TestStepReview> = emptyList(),
 )
 
 data class TimelineHeader(
@@ -159,6 +172,8 @@ class RunTimelineViewModel(
             val toolTimes = mutableMapOf<Int, MutableList<RunEvent.ToolResult>>()
             val beforeScreens = events.filterIsInstance<RunEvent.ActionVerification>()
                 .mapNotNull { check -> check.beforeScreenshotId?.let { check.step to it } }.toSet()
+            val dispatches = events.filterIsInstance<RunEvent.ActionDispatched>().groupBy { it.step }
+            val checks = events.filterIsInstance<RunEvent.ActionVerification>().associateBy { it.step to it.callId }
             var current: Int? = null
             fun at(step: Int) = rows.getOrPut(step) { TimelineStep(step, "", null, null, null, emptyList(), null) }.also { current = step }
             fun tag(t: Tag) { current?.let { s -> rows[s] = rows.getValue(s).let { it.copy(tags = it.tags + t) } } }
@@ -187,17 +202,26 @@ class RunTimelineViewModel(
                         screenshotId = row.screenshotId ?: e.screenshotId,
                     )
                 }
+                is RunEvent.ActionDispatched -> at(e.step).let { row ->
+                    rows[e.step] = row.copy(tool = row.tool ?: toolLabel(e.tool))
+                }
                 is RunEvent.Media -> at(e.step).let { rows[e.step] = it.copy(screenshotId = it.screenshotId ?: e.mediaId) }
+                is RunEvent.TestStepReview -> at(e.step).let { row ->
+                    rows[e.step] = row.copy(visualChecks = row.visualChecks + e)
+                }
                 is RunEvent.Activity -> {
                     val row = at(e.step)
-                    val next = TimelineActivity(e.kind, toolLabel(e.label), e.target, e.effect, obsIds = e.obsIds)
+                    val next = TimelineActivity(e.kind, toolLabel(e.label), e.target, e.effect, obsIds = e.obsIds, callId = e.callId)
                     val last = row.activities.lastOrNull()
                     val activities = if (e.kind == "observe" && last?.kind == "observe" && last.target == e.target) {
                         row.activities.dropLast(1) + last.copy(count = last.count + 1, obsIds = (last.obsIds + e.obsIds).distinct())
                     } else row.activities + next
                     rows[e.step] = row.copy(activities = activities)
                 }
-                is RunEvent.Verifier -> tag(verifierTag(e.verdict))
+                is RunEvent.AssertionStep -> at(e.afterStep).let { row ->
+                    rows[e.afterStep] = row.copy(assertions = row.assertions + e)
+                }
+                is RunEvent.Verifier -> if (e.verdict != "no_assertions") tag(verifierTag(e.verdict))
                 is RunEvent.Confirmation -> tag(
                     when (e.decision) {
                         "approved" -> Tag(tr(R.string.tag_approved), TagTone.Ok)
@@ -213,13 +237,37 @@ class RunTimelineViewModel(
                 val results = toolTimes[row.step].orEmpty()
                 // do_steps 和复合工具也会记子动作;外层的 durationMs 已包含它们。
                 val outer = results.filter { it.source == "model" && it.durationMs > 0 }
-                val measured = (outer.ifEmpty { results.filter { it.durationMs > 0 } }).sumOf { it.durationMs }
+                val dispatched = dispatches[row.step].orEmpty().associateBy { it.callId }
+                val perOperation = results.filterNot { it.tool == "do_steps" && results.size > 1 }
+                val operations = perOperation.mapNotNull { result ->
+                    val sent = dispatched[result.callId]
+                    val legacyCheck = TestReportCopy.legacyActionCheck(result)
+                    val check = result.callId?.let { checks[row.step to it] } ?: legacyCheck
+                    if (sent == null && check == null && perOperation.size < 2 && result.source != "replay") return@mapNotNull null
+                    val duration = if (sent != null || legacyCheck != null) sent?.durationMs else result.durationMs
+                    val status = if (sent != null || legacyCheck != null) tr(R.string.mp_operation_sent)
+                        else resultLabel(result.resultJson, result.changed)
+                    val label = listOfNotNull(toolLabel(result.tool),
+                        row.activities.firstOrNull { it.callId != null && it.callId == result.callId }?.target
+                            ?: row.detail.takeIf { perOperation.size == 1 }).joinToString(" · ")
+                    TimelineOperation(label, status, duration, check)
+                } + dispatched.values.filter { sent -> results.none { it.callId == sent.callId } }.map { sent ->
+                    TimelineOperation(toolLabel(sent.tool), tr(R.string.mp_operation_sent), sent.durationMs,
+                        checks[row.step to sent.callId])
+                }
+                val measured = if (operations.any { it.check != null } || dispatched.isNotEmpty()) {
+                    operations.sumOf { it.durationMs ?: 0 }
+                } else {
+                    (outer.ifEmpty { results.filter { it.durationMs > 0 } }).sumOf { it.durationMs }
+                }
                 row.copy(
                     said = clipSaid(row.said),
                     screenshotBeforeAction = row.screenshotId?.let { id ->
                         (row.step to id) in beforeScreens || results.any { it.screenshotId == id && it.isLegacyBeforeScreenshot() }
                     } == true,
+                    result = row.result.takeIf { operations.isEmpty() },
                     timing = StepTiming(modelTimes[row.step], measured.takeIf { it > 0 }, retryTimes[row.step] ?: 0),
+                    operations = operations,
                 )
             }
         }
@@ -234,13 +282,13 @@ class RunTimelineViewModel(
             }.joinToString(" · ")
         }
 
-        private fun shortDuration(ms: Long): String = when {
+        internal fun shortDuration(ms: Long): String = when {
             ms < 1_000 -> tr(R.string.duration_ms, ms)
             ms < 60_000 -> tr(R.string.duration_seconds_decimal, "%.1f".format(java.util.Locale.ROOT, ms / 1_000.0))
             else -> duration(ms)
         }
 
-        private fun clipSaid(s: String) = if (s.length <= SAID_MAX) s else s.take(SAID_MAX) + "…"
+        private fun clipSaid(s: String) = if (s.length <= SAID_MAX) s else s.takeWhole(SAID_MAX) + "…"
 
         private val DETAIL_KEYS = listOf("text", "package", "query", "key", "direction", "ref", "answer", "reason")
 
@@ -262,7 +310,7 @@ class RunTimelineViewModel(
             val code = (parsed?.get("error") as? JsonPrimitive)?.contentOrNull
                 ?: ERROR.find(json)?.groupValues?.get(1)
             val message = (parsed?.get("message") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            val reason = ERROR_LABELS[code] ?: message?.let { com.wangzan101.mika.core.record.Redactor.text(it).take(240) }
+            val reason = ERROR_LABELS[code] ?: message?.let { com.wangzan101.mika.core.record.Redactor.text(it).takeWhole(240) }
                 ?: code?.takeIf { it.isNotBlank() }?.take(100)
             return reason?.let { tr(R.string.result_error_detail, it) }
         }
@@ -360,7 +408,8 @@ class RunTimelineViewModel(
             else -> Tag(tr(R.string.verify_unverified), TagTone.Warn)
         }
 
-        private fun verdictLabel(verdict: String?) = if (verdict == null) tr(R.string.verify_none) else verifierTag(verdict).text
+        private fun verdictLabel(verdict: String?) =
+            if (verdict == null || verdict == "no_assertions") tr(R.string.verify_none) else verifierTag(verdict).text
 
         /** 结局的基调:已办成绿、没办成红、只办成一部分/做不了黄、进行中或没核实的灰。 */
         private fun outcomeTone(outcome: String?, judged: String?, running: Boolean): TileTone = when {

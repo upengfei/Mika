@@ -37,6 +37,15 @@ class CapsuleCardModelTest {
 
     // ---------- 只说一件 ----------
 
+    @Test fun followedConversationStaysVisibleAfterTheResultExpires() {
+        val ended = card("a", TaskState.Succeeded("好了"), CapsuleKind.Done)
+        val current = CardView.Chat("c-z", current = true)
+        assertEquals("a", keyOf(CapsuleCards.of(listOf(ended), follow = "c-a", idle = current)))
+        val followed = CardView.Chat("c-a", current = true)
+        val unrelated = card("b", TaskState.Succeeded("另一段对话"), CapsuleKind.Done)
+        assertEquals(followed, CapsuleCards.of(listOf(unrelated), follow = "c-a", idle = followed))
+    }
+
     @Test fun keptPageCardWhenNothingElse() {
         val kept = KeptPage(3, "c-k", "r-k", "播放课程", "course.example.com", null, null, 0, 7_200_000)
         val v = CapsuleCards.of(emptyList(), null, idle = CardView.Chat("c-x"), kept = kept)

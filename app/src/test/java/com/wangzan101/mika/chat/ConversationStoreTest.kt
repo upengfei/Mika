@@ -178,7 +178,7 @@ class ConversationStoreTest {
         gone.cancel()
         assertEquals(listOf(id), changes)
         assertEquals(listOf(id), deletions)
-        assertEquals(listOf("$other.json"), dir.list()!!.sorted())
+        assertEquals(listOf("$id.epoch", "$other.json").sorted(), dir.list()!!.sorted())
         assertEquals(listOf(other), store.list().map { it.id })
         assertEquals(emptyList<Turn>(), store.turns(id))
         assertEquals(null, store.title(id))
@@ -235,11 +235,37 @@ class ConversationStoreTest {
         store.delete(id)
         assertFalse(store.setTitle(id, "天气"))
         store.updateTurn(id, "r1") { it.copy(outcome = "补上的") }
-        assertTrue(dir.list()!!.isEmpty())
+        assertEquals(listOf("$id.epoch"), dir.list()!!.sorted())
+        assertEquals(emptyList<Turn>(), store.turns(id))
 
         store.append(id, Turn("再来", "好", "succeeded"))
         assertTrue(store.setTitle(id, "再来"))
         assertEquals(listOf("再来"), store.list().map { it.title })
+    }
+
+    /** 旧任务带着删除前的代次写回时不复活对话;新触发拿到新代次后可以在原编号下写出结果。代次重启后仍在。 */
+    @Test fun staleRunEpochDoesNotReviveADeletedConversation() {
+        val dir = tmp.newFolder("c")
+        val store = ConversationStore(dir)
+        val id = store.newConversation()
+        store.append(id, Turn("查天气", "晴", "succeeded"))
+        assertEquals(0L, store.epoch(id))
+        store.delete(id)
+        assertEquals(1L, store.epoch(id))
+        store.append(id, Turn("旧任务", "不该出现", "failed", runId = "old"), runEpoch = 0L)
+        assertEquals(emptyList<Turn>(), store.turns(id))
+        assertEquals(listOf("$id.epoch"), dir.list()!!.filter { !it.endsWith(".tmp") }.sorted())
+
+        store.append(id, Turn("新计划", "结果", "succeeded", runId = "new"), runEpoch = 1L)
+        assertEquals(listOf("新计划"), store.turns(id).map { it.userText })
+
+        val again = ConversationStore(dir)
+        assertEquals(1L, again.epoch(id))
+        again.delete(id)
+        assertEquals(2L, again.epoch(id))
+        again.append(id, Turn("过期", "不该出现", "failed", runId = "stale"), runEpoch = 1L)
+        assertTrue(again.turns(id).none { it.userText == "过期" })
+        assertEquals(2L, ConversationStore(dir).epoch(id))
     }
 
     @Test fun corruptFileReadsAsEmpty() {

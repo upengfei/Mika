@@ -861,13 +861,30 @@ class ChatViewModel(
         }
     }
 
+    /** Copy content selected in the attachment panel before the message is sent. */
+    internal fun copyPickedAttachments(uris: List<String>, conversationId: String?) {
+        if (conversationId != _ui.value.conversationId || !canAttach(_ui.value) || uris.isEmpty()) return
+        val id = draftConversation()
+        copyToDraft(id, uris.filterNot { uri -> _ui.value.attachments.any { it.uri == uri } }) { uri ->
+            importAttachments(id, listOf(uri))
+        }
+    }
+
     /** Copy selected device files into the conversation that opened the browser. */
     internal fun importDeviceAttachments(conversationId: String, paths: List<String>,
         copy: suspend (String, String) -> com.wangzan101.mika.core.cap.devicefiles.DeviceFileImport) {
-        if (_ui.value.conversationId != conversationId || !canAttach(_ui.value) || paths.isEmpty()) return
-        val slots = (AttachTray.LIMIT - _ui.value.attachments.size).coerceAtLeast(0)
-        val selected = paths.distinct().take(slots)
-        val dropped = (paths.distinct().size - selected.size).coerceAtLeast(0)
+        if (_ui.value.conversationId != conversationId || !canAttach(_ui.value)) return
+        copyToDraft(conversationId, paths) { path ->
+            val result = copy(path, conversationId)
+            ImportResult(listOf(result.path to result.size), emptyList())
+        }
+    }
+
+    private fun copyToDraft(conversationId: String, sources: List<String>, copy: suspend (String) -> ImportResult) {
+        if (sources.isEmpty()) return
+        val distinct = sources.distinct()
+        val selected = distinct.take((AttachTray.LIMIT - _ui.value.attachments.size).coerceAtLeast(0))
+        val dropped = distinct.size - selected.size
         if (selected.isEmpty()) {
             updateDraft(conversationId) { it.copy(overLimit = dropped) }
             return
@@ -877,12 +894,16 @@ class ChatViewModel(
             val added = mutableListOf<PendingAttachment>()
             val failures = mutableListOf<AttachmentFailure>()
             try {
-                for (path in selected) {
+                for (source in selected) {
                     if (conversationId in _deleted.value || conversationId in deleting) break
                     try {
-                        val result = copy(path, conversationId)
-                        added += PendingAttachment("workspace:$conversationId:${result.path}", result.path.substringAfterLast('/'), result.size,
-                            workspaceConversationId = conversationId, workspacePath = result.path)
+                        val result = copy(source)
+                        failures += result.failures
+                        result.added.forEach { (path, size) ->
+                            val uri = source.takeIf { it.startsWith("content://") } ?: "workspace:$conversationId:$path"
+                            added += PendingAttachment(uri, path.substringAfterLast('/'), size,
+                                workspaceConversationId = conversationId, workspacePath = path)
+                        }
                     } catch (e: CancellationException) { throw e } catch (e: Exception) {
                         val reason = when ((e as? com.wangzan101.mika.core.workspace.SandboxError)?.code) {
                             "too_large" -> AttachmentFailureReason.TOO_LARGE
@@ -890,13 +911,13 @@ class ChatViewModel(
                             "workspace_limit" -> AttachmentFailureReason.WORKSPACE_LIMIT
                             else -> AttachmentFailureReason.IO_ERROR
                         }
-                        failures += AttachmentFailure(path.substringAfterLast('/'), reason)
+                        failures += AttachmentFailure(source.substringAfterLast('/'), reason)
                     }
                 }
             } finally {
                 updateDraft(conversationId) { draft ->
                     val (merged, overflow) = AttachTray.add(draft.attachments, added)
-                    draft.copy(importing = false, attachments = merged, rejected = failures, overLimit = draft.overLimit + overflow)
+                    draft.copy(importing = false, attachments = merged, rejected = failures, overLimit = dropped + overflow)
                 }
             }
         }

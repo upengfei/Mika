@@ -1,9 +1,12 @@
 package com.wangzan101.mika.ui
 
+import androidx.compose.runtime.key
+import com.wangzan101.mika.ui.components.PageIntro
+import com.wangzan101.mika.ui.components.FoldContent
+import com.wangzan101.mika.ui.components.PageEnter
 import android.content.Context
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.key
 import androidx.compose.foundation.layout.imePadding
 import com.wangzan101.mika.core.record.RunSummary
 import com.wangzan101.mika.testworkspace.TestCaseDraft
@@ -45,6 +48,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wangzan101.mika.R
 import com.wangzan101.mika.cap.phone.a11y.launchableApps
 import com.wangzan101.mika.core.automation.TestModelPolicy
+import com.wangzan101.mika.core.automation.TestAssertionKind
+import com.wangzan101.mika.core.automation.TestAssertionSpec
+import com.wangzan101.mika.core.automation.TestStepSpec
 import com.wangzan101.mika.core.automation.TestTaskContract
 import com.wangzan101.mika.core.automation.TestTaskContracts
 import com.wangzan101.mika.core.automation.TestTaskFormat
@@ -89,7 +95,6 @@ import com.wangzan101.mika.task.TriggerRuntime
 import com.wangzan101.mika.task.TaskCenterState
 import com.wangzan101.mika.task.TaskService
 import com.wangzan101.mika.takeover.TakeoverQueue
-import com.wangzan101.mika.testworkspace.explorationExecutionId
 import com.wangzan101.mika.testworkspace.DEFAULT_EXPLORATION_STEP_LIMIT
 import com.wangzan101.mika.testworkspace.EXPLORATION_STEP_LIMIT_RANGE
 
@@ -130,12 +135,14 @@ fun TestWorkspaceScreen(
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val activeTasks by taskState.runs.collectAsState()
     val hasActiveTask = activeTasks.isNotEmpty()
-    val exploringTasks = remember(activeTasks) {
-        activeTasks.mapNotNull { task -> explorationExecutionId(task.goal)?.let { it to task } }.toMap()
-    }
     val repository = remember(context) { TestCaseRepository.shared(context) }
     val runRepository = remember(context) {
         TestRunRepository(RunStore(context), File(context.filesDir, "test-reports"), repository::execution)
+    }
+    val observedTasks = remember(activeTasks, runRepository) {
+        activeTasks.mapNotNull { task ->
+            runRepository.identity(task.goal)?.takeIf { it.mode != null }?.executionId?.let { it to task }
+        }.toMap()
     }
     fun isRunning(run: RunSummary): Boolean = taskState.runs.value.any { task ->
         task.runId.value == run.id || (task.runId.value == null && task.goal == run.goal)
@@ -188,6 +195,7 @@ fun TestWorkspaceScreen(
     var editorTargetApp by remember { mutableStateOf("") }
     var editorSuiteName by remember { mutableStateOf("") }
     var editorLabels by remember { mutableStateOf("") }
+    var editorAssertions by remember { mutableStateOf<List<TestAssertionSpec>>(emptyList()) }
     var pendingImport by remember { mutableStateOf<TestTaskContract?>(null) }
     var pendingDelete by remember { mutableStateOf<String?>(null) }
     var pendingMove by remember { mutableStateOf<ManagedTestCase?>(null) }
@@ -230,7 +238,6 @@ fun TestWorkspaceScreen(
     }
     var awaitingExecution by rememberSaveable { mutableStateOf<String?>(null) }
     var reviewDraft by remember { mutableStateOf<TestTaskContract?>(null) }
-    var expectedText by remember { mutableStateOf("") }
     var draftInitialText by remember { mutableStateOf("") }
 
     var batchRunning by remember { mutableStateOf(false) }
@@ -275,7 +282,7 @@ fun TestWorkspaceScreen(
             reportId = null
             section = TestWorkspaceSection.History
             awaitingExecution = receipt.executionId
-            if (mode == TestRunMode.Exploration) observe(receipt.executionId)
+            observe(receipt.executionId)
         }.onFailure { error = it.message ?: "无法开始测试" }
     }
 
@@ -317,17 +324,17 @@ fun TestWorkspaceScreen(
             if (revision != historyRevision) return@LaunchedEffect
             runs = latest
             if (observing != null && observedExecution == observing) {
-                val mine = runs.firstOrNull { explorationExecutionId(it.goal) == observing }
+                val mine = runs.firstOrNull { runRepository.identity(it.goal)?.executionId == observing }
                 if (mine?.endedAtMs != null) {
                     observedExecution = null
                     if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) reportId = mine.id
                     if (awaitingExecution == observing) awaitingExecution = null
                     break
                 }
-                if (exploringTasks[observing] == null && System.currentTimeMillis() >= deadline) {
+                if (observedTasks[observing] == null && System.currentTimeMillis() >= deadline) {
                     observedExecution = null
                     if (awaitingExecution == observing) awaitingExecution = null
-                    error = if (mine == null) "未收到测试运行记录，请检查设备与模型设置。" else "探索已中断，可以在运行记录中查看已采集的信息。"
+                    error = if (mine == null) "未收到测试运行记录，请检查设备与模型设置。" else "测试已中断，可以在运行记录中查看已采集的信息。"
                     break
                 }
             }
@@ -339,7 +346,7 @@ fun TestWorkspaceScreen(
                     if (!isExploration && observedExecution == null) reportId = mine.id
                     break
                 }
-                val taskStillRunning = if (isExploration) exploringTasks[execution] != null else hasActiveTask
+                val taskStillRunning = if (isExploration) observedTasks[execution] != null else hasActiveTask
                 if (!taskStillRunning && System.currentTimeMillis() >= deadline) {
                     awaitingExecution = null
                     error = "未收到测试运行记录，请检查设备与模型设置。"
@@ -355,6 +362,7 @@ fun TestWorkspaceScreen(
         editorId = record?.id
         editorName = record?.current?.contract?.name.orEmpty()
         editorCommand = record?.current?.contract?.command.orEmpty()
+        editorAssertions = record?.current?.contract?.assertions.orEmpty()
         editorTargetApp = record?.current?.contract?.targetApp.orEmpty()
         editorSuiteName = record?.let { repository.suites(it.projectId).firstOrNull { suite -> suite.id == it.suiteId }?.name }.orEmpty()
         editorLabels = record?.labels?.joinToString(", ").orEmpty()
@@ -402,7 +410,7 @@ fun TestWorkspaceScreen(
     observedExecution?.let { id ->
         val snapshot = remember(id) { repository.execution(id) }
         key(id) {
-            ExplorationObservationScreen(snapshot, exploringTasks[id], takeoverQueue, onBack = ::back)
+            ExplorationObservationScreen(snapshot, observedTasks[id], takeoverQueue, onBack = ::back)
         }
         return
     }
@@ -420,7 +428,7 @@ fun TestWorkspaceScreen(
         runDeleteError = null
         pendingRunDelete = id
     }
-    key(section, reportId) {
+    PageEnter(section to reportId) {
     SubPage(
         if (openedReport == null && initialReportId == null) pageTitle else stringResource(R.string.mp_home_report),
         onBack = if (section == null && reportId == null) null else ::back,
@@ -429,6 +437,19 @@ fun TestWorkspaceScreen(
             TextButton(onClick = onSettings) { Text(stringResource(R.string.mp_home_settings)) }
         }) else null,
     ) {
+        val intro = when {
+            openedReport != null -> R.string.shike_intro_report
+            initialReportId != null -> null
+            else -> when (section) {
+                TestWorkspaceSection.Projects -> R.string.shike_intro_projects
+                TestWorkspaceSection.Suites -> R.string.shike_intro_suites
+                TestWorkspaceSection.Cases -> R.string.shike_intro_cases
+                TestWorkspaceSection.History -> R.string.shike_intro_history
+                TestWorkspaceSection.Reports -> R.string.shike_intro_reports
+                null -> R.string.shike_intro_workspace
+            }
+        }
+        intro?.let { PageIntro(stringResource(it)) }
         if (openedReport != null) {
             val identity = runRepository.identity(openedReport.goal)
             val snapshot = identity?.executionId?.let(repository::execution)
@@ -452,7 +473,6 @@ fun TestWorkspaceScreen(
                 }),
                 onDraft = if (identity?.mode != TestRunMode.Exploration || openedReport.endedAtMs == null || snapshot == null) null else ({
                     reviewDraft = TestCaseDraft.fromExploration(snapshot.contract, runRepository.events(openedReport.id), "case-${UUID.randomUUID()}")
-                    expectedText = ""
                     draftInitialText = ""
                     error = null
                     if (reviewDraft == null) error = "这次探索没有可保存的有效操作。"
@@ -697,7 +717,7 @@ fun TestWorkspaceScreen(
                                 exportYaml.launch(pendingExportName)
                             }) { Text(stringResource(R.string.test_workspace_export_yaml)) }
                         }
-                        if (expandedCaseId == record.id) {
+                        FoldContent(expandedCaseId == record.id) {
                             GroupLabel(stringResource(R.string.test_workspace_suite))
                             Text(suites.firstOrNull { it.id == record.suiteId }?.name.orEmpty(), style = MikaType.Caption, color = MikaTheme.colors.ink2)
                             val ordered = repository.orderedCases(record.projectId, record.suiteId)
@@ -716,10 +736,14 @@ fun TestWorkspaceScreen(
                             if (contract.steps.isEmpty()) Text("—", style = MikaType.Caption, color = MikaTheme.colors.ink3)
                             else contract.steps.forEachIndexed { index, step ->
                                 Text("${index + 1}. ${step.instruction}", style = MikaType.Caption, color = MikaTheme.colors.ink2, modifier = Modifier.padding(vertical = 3.dp))
+                                contract.assertions.filter { it.afterStepId == step.id }.forEach {
+                                    Text("断言 · ${it.description}", Modifier.padding(start = 12.dp), style = MikaType.Caption)
+                                }
                             }
                             GroupLabel(stringResource(R.string.test_workspace_assertions))
-                            if (contract.assertions.isEmpty()) Text("—", style = MikaType.Caption, color = MikaTheme.colors.ink3)
-                            else contract.assertions.forEach { assertion ->
+                            val finalAssertions = contract.assertions.filter { it.afterStepId == null }
+                            if (finalAssertions.isEmpty()) Text("—", style = MikaType.Caption, color = MikaTheme.colors.ink3)
+                            else finalAssertions.forEach { assertion ->
                                 Text("${assertion.kind.name} · ${assertion.description}", style = MikaType.Caption, color = MikaTheme.colors.ink2, modifier = Modifier.padding(vertical = 3.dp))
                                 if (assertion.kind == com.wangzan101.mika.core.automation.TestAssertionKind.HARD) {
                                     Text(assertion.expectedText?.let { "预期文字：$it" } ?: "待配置客观校验条件", style = MikaType.Hint, color = MikaTheme.colors.ink3)
@@ -783,7 +807,7 @@ fun TestWorkspaceScreen(
                         )
                         TextButton(onClick = { reportId = run.id; error = null }) { Text(stringResource(R.string.mp_home_view_report)) }
                         if (run.endedAtMs == null && identity?.executionId != null) {
-                            if (identity.mode == TestRunMode.Exploration && exploringTasks[identity.executionId] != null) {
+                            if (observedTasks[identity.executionId] != null) {
                                 TextButton(onClick = { observe(identity.executionId) }) { Text(stringResource(R.string.mp_explore_watch)) }
                             }
                             TextButton(onClick = { stop(identity.executionId) }) { Text(stringResource(R.string.mp_home_stop)) }
@@ -845,6 +869,9 @@ fun TestWorkspaceScreen(
                     Text(if (phoneReady) "手机操作已就绪" else "手机操作未就绪")
                     if (!modelReady) TextButton(onClick = { pendingRevision = null; onModels() }) { Text(stringResource(R.string.mp_home_model_setup)) }
                     if (contract.assertions.isNotEmpty()) Text("断言  " + contract.assertions.joinToString("、") { it.description })
+                    if (contract.assertions.any { it.afterStepId != null }) {
+                        Text("步骤断言随固定回归执行。", style = MikaType.Caption, color = MikaTheme.colors.ink3)
+                    }
                     ExplorationStepLimitField(limitInput, { limitInput = it }, explorationLimit != null)
                     error?.let { Text(it, color = MikaTheme.colors.bad) }
                 }
@@ -920,6 +947,7 @@ fun TestWorkspaceScreen(
 
     reviewDraft?.let { draft ->
         val selected = remember(draft) { androidx.compose.runtime.mutableStateListOf(*draft.steps.map { it.id }.toTypedArray()) }
+        var assertions by remember(draft) { mutableStateOf(draft.assertions) }
         AlertDialog(
             onDismissRequest = { reviewDraft = null },
             title = { Text(stringResource(R.string.mp_home_draft_review)) },
@@ -937,14 +965,12 @@ fun TestWorkspaceScreen(
                         Text(stringResource(R.string.mp_home_draft_missing_selectors))
                     }
                     OutlinedTextField(draftInitialText, { draftInitialText = it }, label = { Text(stringResource(R.string.mp_home_draft_start)) })
-                    OutlinedTextField(expectedText, { expectedText = it }, label = { Text(stringResource(R.string.mp_home_draft_expected)) })
+                    CaseAssertionEditor(draft.steps.filter { it.id in selected }, assertions, { assertions = it })
                     error?.let { Text(it, color = MikaTheme.colors.bad) }
                 }
             },
-            confirmButton = { TextButton(enabled = selected.isNotEmpty() && expectedText.isNotBlank(), onClick = {
+            confirmButton = { TextButton(enabled = selected.isNotEmpty(), onClick = {
                 runCatching {
-                    val expected = expectedText.trim()
-                    val assertion = com.wangzan101.mika.core.automation.TestAssertionSpec("verify", com.wangzan101.mika.core.automation.TestAssertionKind.HARD, expected, expectedText = expected)
                     val sourceProject = openedReport?.let { runRepository.identity(it.goal)?.executionId }?.let(repository::execution)?.projectId ?: selectedProjectId
                     val destination = repository.suites(sourceProject).firstOrNull() ?: repository.createSuite(sourceProject, "常规")
                     val steps = draft.steps.filter { it.id in selected }.toMutableList()
@@ -954,7 +980,7 @@ fun TestWorkspaceScreen(
                         require(firstTap >= 0) { "这次选择没有可配置页面前置条件的固定点击。" }
                         steps[firstTap] = steps[firstTap].copy(beforeText = initial)
                     }
-                    val saved = repository.createCase(draft.copy(steps = steps, assertions = listOf(assertion)), sourceProject, destination.id)
+                    val saved = repository.createCase(draft.copy(steps = steps, assertions = assertions), sourceProject, destination.id)
                     reviewDraft = null
                     selectProject(sourceProject)
                     section = TestWorkspaceSection.Cases
@@ -967,6 +993,7 @@ fun TestWorkspaceScreen(
     }
 
     if (editorOpen) {
+        val currentSteps = editorId?.let(repository::case)?.current?.contract?.steps.orEmpty()
         AlertDialog(
             onDismissRequest = { editorOpen = false; editorId = null; editorName = ""; editorCommand = "" },
             title = { Text(stringResource(if (editorId == null) R.string.test_workspace_create else R.string.test_workspace_edit)) },
@@ -977,6 +1004,7 @@ fun TestWorkspaceScreen(
                     OutlinedTextField(editorTargetApp, { editorTargetApp = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text(stringResource(R.string.test_workspace_target_app)) }, singleLine = true)
                     OutlinedTextField(editorSuiteName, { editorSuiteName = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text(stringResource(R.string.test_workspace_suite)) }, singleLine = true)
                     OutlinedTextField(editorLabels, { editorLabels = it }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text(stringResource(R.string.test_workspace_labels)) }, singleLine = true)
+                    CaseAssertionEditor(currentSteps, editorAssertions, { editorAssertions = it })
                     error?.let { Text(it, Modifier.padding(top = 8.dp), style = MikaType.Caption, color = MikaTheme.colors.bad) }
                 }
             },
@@ -991,7 +1019,7 @@ fun TestWorkspaceScreen(
                         if (existing == null) {
                             val id = "case-${UUID.randomUUID().toString().replace("-", "").take(12)}"
                             repository.createCase(
-                                TestTaskContract(id = id, name = editorName.trim(), command = editorCommand.trim(), targetApp = editorTargetApp.trim().ifBlank { repository.project(selectedProjectId)?.targetApp }, modelPolicy = TestModelPolicy("configured", "workspace-v1")),
+                                TestTaskContract(id = id, name = editorName.trim(), command = editorCommand.trim(), targetApp = editorTargetApp.trim().ifBlank { repository.project(selectedProjectId)?.targetApp }, modelPolicy = TestModelPolicy("configured", "workspace-v1"), assertions = editorAssertions),
                                 selectedProjectId,
                                 suite.id,
                                 labels,
@@ -999,7 +1027,8 @@ fun TestWorkspaceScreen(
                         } else {
                             repository.revise(
                                 existing.id,
-                                existing.current.contract.copy(name = editorName.trim(), command = editorCommand.trim(), targetApp = editorTargetApp.trim().ifBlank { null }),
+                                existing.current.contract.copy(name = editorName.trim(), command = editorCommand.trim(),
+                                    targetApp = editorTargetApp.trim().ifBlank { null }, assertions = editorAssertions),
                                 selectedProjectId,
                                 suite.id,
                                 labels,
@@ -1166,7 +1195,7 @@ fun TestWorkspaceScreen(
                             completed = runRepository.testRuns().firstOrNull { runRepository.identity(it.goal)?.executionId == receipt.executionId && it.endedAtMs != null }
                         }
                         val result = completed?.let(::testRunResult)
-                        val known = result == "pass" || result == "fail"
+                        val known = result in setOf("pass", "fail", "no_assertions")
                         if (!known) {
                             error = "整套运行已停止：用例 ${case.current.contract.name} 状态未知或等待超时。"
                             break

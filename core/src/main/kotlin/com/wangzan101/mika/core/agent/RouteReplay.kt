@@ -51,6 +51,9 @@ internal class RouteReplay(
 
     fun stoppedAt(): Int? = replayed?.second?.let { if (it is ReplayOutcome.Completed) null else it.done + 1 }
     fun replayAttempted(): Boolean = replayed != null
+    fun checkpointVerdict(): String? = (replayed?.second as? ReplayOutcome.Diverged)?.error?.takeIf {
+        it == "fail" || it == "cannot_verify"
+    }
 
     /** 交还时读屏用最近操作的那块屏的读元素工具(回放的路线落在哪块屏就读哪块)。 */
     private val dumpTool: String get() = tools.index.nameOf(Verb.ListElements, tools.surface)!!

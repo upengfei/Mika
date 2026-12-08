@@ -97,6 +97,8 @@ data class CapsuleInputs(
     /** 主动能力判为值得提醒、用户还没在提醒列表里看过的条数(只要个数,不带通知里的任何字)。 */
     val notices: Int = 0,
     val observedExplorationRun: String? = null,
+    /** 用户在 Shike 里此刻开着的对话;只在 [mikaInForeground] 时算看过它。 */
+    val viewing: String? = null,
 )
 
 /** 胶囊的状态,按优先级从高到低排([ordinal] 小的先显示);[Idle] 是「一直显示」时没任务的图标。 */
@@ -173,6 +175,8 @@ class CapsuleModel(private val reasonLabel: (String) -> String? = { null }) {
     private val takeoverSince = LinkedHashMap<String, Long>()
     /** 用户在卡片里看过的要你处理和结果:不再展开成胶囊。 */
     private val seen = HashSet<Mark>()
+    /** 办完了、用户还没看过的结果,最近的在前。胶囊停完后扇形里仍留「查看结果」。 */
+    private val unseenRuns = ArrayList<CapsuleRun>()
     /** 卡片展开起的时刻;展开着时结束的任务不往下计时。 */
     private var frozenSince: Long? = null
     private var lastRuns: List<CapsuleRun> = emptyList()
@@ -200,7 +204,15 @@ class CapsuleModel(private val reasonLabel: (String) -> String? = { null }) {
             frozenSince = null
         }
         dropped.retainAll(keys)
-        inputs.runs.filter { it.state.ended() && it.key !in dropped }.forEach { ended.getOrPut(it.key) { Ended(it, frozenSince ?: now) } }
+        inputs.runs.filter { it.state.ended() && it.key !in dropped && it.key !in ended }.forEach {
+            ended[it.key] = Ended(it, frozenSince ?: now)
+            unseenRuns.removeAll { u -> u.key == it.key }
+            unseenRuns.add(0, it)
+            while (unseenRuns.size > UNSEEN_KEEP) unseenRuns.removeAt(unseenRuns.lastIndex)
+        }
+        if (inputs.mode == CapsuleMode.Off) unseenRuns.clear()
+        if (inputs.mikaInForeground) inputs.viewing?.let(::viewed)
+        if (inputs.cardOpen) unseenRuns.removeAll { unseen -> ended.containsKey(unseen.key) }
         if (frozenSince == null) drop(ended.filterValues { now - it.at >= LINGER_MS }.keys)
         firstSeen.keys.retainAll(keys + ended.keys)
         val waiting = inputs.runs.filter { it.state is TaskState.WaitingTakeover && it.stage != Takeover.Stage.None }.map { it.key }
@@ -232,7 +244,18 @@ class CapsuleModel(private val reasonLabel: (String) -> String? = { null }) {
     }
 
     /** 对话 [conversationId] 删掉了:它已结束的任务马上从胶囊和卡片上拿掉,进行中的照旧。 */
-    fun forget(conversationId: String) = drop(ended.filterValues { it.run.conversationId == conversationId }.keys)
+    fun forget(conversationId: String) {
+        drop(ended.filterValues { it.run.conversationId == conversationId }.keys)
+        viewed(conversationId)
+    }
+
+    /** 用户看过了这个对话:它办完的结果不再留入口。 */
+    fun viewed(conversationId: String) {
+        unseenRuns.removeAll { it.conversationId == conversationId }
+    }
+
+    /** 办完了还没看过的结果,最近的在前。 */
+    fun unseen(): List<CapsuleRun> = unseenRuns.toList()
 
     private fun drop(keys: Set<String>) {
         ended.keys.removeAll(keys)
@@ -398,6 +421,7 @@ class CapsuleModel(private val reasonLabel: (String) -> String? = { null }) {
         const val PILL_MS = 4_000L
         /** 办完后一共停多久(展开的那段加上缩回一颗带角标的那段)。 */
         const val LINGER_MS = 10_000L
+        const val UNSEEN_KEEP = 1
         val HANDED_OVER: String get() = tr(R.string.capsule_you_handle)
         val THINKING: String get() = tr(R.string.capsule_thinking)
         val PREPARING: String get() = tr(R.string.runtime_preparing)

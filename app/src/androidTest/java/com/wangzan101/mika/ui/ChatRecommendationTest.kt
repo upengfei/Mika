@@ -3,6 +3,7 @@ package com.wangzan101.mika.ui
 import android.graphics.Bitmap
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -25,7 +26,7 @@ import org.junit.runner.RunWith
 import java.io.File
 import java.util.UUID
 
-/** 空输入框可直接填推荐任务;已有草稿时,误触只会询问,明确确认后才替换。 */
+/** 空对话里的星云联动预填示例，已有草稿时收起。 */
 @RunWith(AndroidJUnit4::class)
 class ChatRecommendationTest {
     @get:Rule(order = Int.MIN_VALUE) val chinese = ChineseUi()
@@ -71,20 +72,21 @@ class ChatRecommendationTest {
         compose.onNodeWithText("替换当前草稿？").assertDoesNotExist()
     }
 
-    @Test fun nonemptyDraftIsReplacedOnlyAfterConfirmation() {
+    @Test fun nebulaSelectionChangesTheExample() {
+        show()
+        val recommendation = ChatCopy.examples[1]
+        compose.onNodeWithContentDescription(recommendation.title).performClick()
+        compose.onNodeWithText(recommendation.title).performClick()
+        compose.onNodeWithTag("composer-field").assertTextEquals(recommendation.prompt)
+    }
+
+    @Test fun draftHidesNebulaAndExample() {
         show()
         val original = "已经写好、还没发送的长草稿"
-        val recommendation = ChatCopy.examples.first()
         compose.onNodeWithTag("composer-field").performTextInput(original)
 
-        compose.onNodeWithText(recommendation.title).performClick()
-        compose.onNodeWithText("替换当前草稿？").assertExists()
+        compose.onNodeWithTag("empty-nebula").assertDoesNotExist()
+        compose.onNodeWithText(ChatCopy.examples.first().title).assertDoesNotExist()
         compose.onNodeWithTag("composer-field").assertTextEquals(original)
-        compose.onNodeWithText("取消").performClick()
-        compose.onNodeWithTag("composer-field").assertTextEquals(original)
-
-        compose.onNodeWithText(recommendation.title).performClick()
-        compose.onNodeWithTag("confirm-replace-draft").performClick()
-        compose.onNodeWithTag("composer-field").assertTextEquals(recommendation.prompt)
     }
 }

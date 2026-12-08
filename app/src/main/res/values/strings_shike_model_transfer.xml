@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string translatable="false" name="shike_model_transfer">模型配置迁移</string>
+    <string translatable="false" name="shike_model_import">导入配置</string>
+    <string translatable="false" name="shike_model_import_sub">从文件恢复服务商和模型用途</string>
+    <string translatable="false" name="shike_model_export">导出配置</string>
+    <string translatable="false" name="shike_model_export_sub">保存文件，供其他设备导入</string>
+    <string translatable="false" name="shike_model_export_plain">导出普通文件</string>
+    <string translatable="false" name="shike_model_export_private">导出含 API Key 的加密文件</string>
+    <string translatable="false" name="shike_model_export_info">普通文件只包含服务商和模型设置。加密文件还可迁移手动配置的 API Key。</string>
+    <string translatable="false" name="shike_model_export_done">模型配置已导出</string>
+    <string translatable="false" name="shike_model_password_set">设置迁移密码</string>
+    <string translatable="false" name="shike_model_password_enter">解锁配置文件</string>
+    <string translatable="false" name="shike_model_password">迁移密码</string>
+    <string translatable="false" name="shike_model_password_again">确认密码</string>
+    <string translatable="false" name="shike_model_password_hint">使用 8 到 128 个字符。接收设备需要此密码。</string>
+    <string translatable="false" name="shike_model_password_mismatch">两次输入的密码不一致</string>
+    <string translatable="false" name="shike_model_unlock">解锁</string>
+    <string translatable="false" name="shike_model_import_preview">预览模型配置</string>
+    <string translatable="false" name="shike_model_import_info">确认后将测试可用的 API Key，并更新下面的模型用途。已有的服务商会保留。</string>
+    <string translatable="false" name="shike_model_import_info_no_models">此文件包含服务商设置，保存后可在模型设置里选择模型。</string>
+    <string translatable="false" name="shike_model_import_main_kept">沿用本机选择</string>
+    <string translatable="false" name="shike_model_import_main">主模型　%1$s</string>
+    <string translatable="false" name="shike_model_import_vision">看图模型　%1$s</string>
+    <string translatable="false" name="shike_model_import_light">轻量模型　%1$s</string>
+    <string translatable="false" name="shike_model_import_fallback">备援模型　%1$s</string>
+    <string translatable="false" name="shike_model_import_main_same">跟随主模型</string>
+    <string translatable="false" name="shike_model_import_vision_off">关闭</string>
+    <string translatable="false" name="shike_model_import_model_name">%1$s · %2$s</string>
+    <string translatable="false" name="shike_model_import_service">%1$s · %2$s</string>
+    <string translatable="false" name="shike_model_import_account">保留本机授权状态，未登录时需重新授权</string>
+    <string translatable="false" name="shike_model_import_key_kept">使用此服务商的本机 API Key</string>
+    <string translatable="false" name="shike_model_import_key_file">使用加密文件中的 API Key</string>
+    <string translatable="false" name="shike_model_import_key_missing">缺少 API Key，将保存为未测试</string>
+    <string translatable="false" name="shike_model_import_start">测试并保存</string>
+    <string translatable="false" name="shike_model_import_save">保存配置</string>
+    <string translatable="false" name="shike_model_import_busy">正在测试模型连接…</string>
+    <string translatable="false" name="shike_model_import_done">模型配置已保存</string>
+    <string translatable="false" name="shike_model_import_done_partial">模型配置已保存。请为缺少凭据的服务商补填 API Key 或重新授权，再测试连接。</string>
+    <string translatable="false" name="shike_model_import_failed">有模型未通过连接测试，配置尚未保存。</string>
+    <string translatable="false" name="shike_model_check_connected">连接通过</string>
+    <string translatable="false" name="shike_model_check_key">缺少 API Key</string>
+    <string translatable="false" name="shike_model_check_account">通过现有账号授权入口核查</string>
+    <string translatable="false" name="shike_model_check_no_tools">模型未调用工具</string>
+    <string translatable="false" name="shike_model_check_failed">连接失败，请检查网络、地址和 API Key</string>
+    <string translatable="false" name="shike_model_check_timeout">连接测试超时</string>
+    <string translatable="false" name="shike_model_file_large">配置文件超过 512 KB</string>
+    <string translatable="false" name="shike_model_file_invalid">无法使用此文件，请选择由 Shike 导出的模型配置文件。</string>
+    <string translatable="false" name="shike_model_file_version">这个配置文件版本暂不支持</string>
+    <string translatable="false" name="shike_model_file_password_wrong">密码错误或加密文件已损坏</string>
+    <string translatable="false" name="shike_model_file_io">文件操作失败，请重试</string>
+    <string translatable="false" name="shike_model_file_export_invalid">当前模型配置含暂不支持迁移的地址或字段。</string>
+    <string translatable="false" name="shike_model_import_changed">本机模型配置已变动，请重新选择文件并预览。</string>
+</resources>

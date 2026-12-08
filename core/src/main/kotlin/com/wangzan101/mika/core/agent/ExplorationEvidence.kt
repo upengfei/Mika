@@ -9,6 +9,8 @@ import com.wangzan101.mika.core.record.RunSink
 import com.wangzan101.mika.core.replay.TestPopupEvidence
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.tool.Verb
+import com.wangzan101.mika.core.uistate.DESCRIBED_ELEMENT
+import com.wangzan101.mika.core.uistate.DESCRIBED_ROLE
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
 import com.wangzan101.mika.core.uistate.interfaces
@@ -177,6 +179,22 @@ internal class ExplorationEvidence(
     fun isUnverifiedRepeat(action: UiElement?): Boolean =
         unresolvedAction != null && action?.name == unresolvedAction
 
+    fun normalizeTapTarget(tool: String, args: JsonObject): JsonObject {
+        val description = (args[DESCRIBED_ELEMENT] as? JsonPrimitive)?.contentOrNull?.trim()
+        val ref = (args["ref"] as? JsonPrimitive)?.contentOrNull
+        val snapshotId = (args["snapshotId"] as? JsonPrimitive)?.contentOrNull
+        if (description.isNullOrEmpty() || ref.isNullOrBlank() || snapshotId.isNullOrBlank() || "x" in args || "y" in args) {
+            return args
+        }
+        val element = tools.interfaces.snapshotFor(tools.declared(tool), args)?.takeIf(::readable)
+            ?.elements?.singleOrNull { it.ref == ref } ?: return args
+        val role = (args[DESCRIBED_ROLE] as? JsonPrimitive)?.contentOrNull?.trim()
+        if (element.secret || element.name.trim() != description || (DESCRIBED_ROLE in args && !element.role.equals(role, ignoreCase = true))) {
+            return args
+        }
+        return JsonObject(args - setOf(DESCRIBED_ELEMENT, DESCRIBED_ROLE))
+    }
+
     fun tapTarget(tool: String, args: JsonObject, before: ScreenSnapshot?): UiElement? {
         val aim = tools.interfaces.actionTarget(tools.declared(tool), args)
         val ref = (aim.args["ref"] as? JsonPrimitive)?.contentOrNull
@@ -249,7 +267,7 @@ internal class ExplorationEvidence(
         return id.takeIf { withContext(Dispatchers.IO) { sink.evidence(id, frame) } }
     }
 
-    private suspend fun capture(screen: ScreenSnapshot): ByteArray? {
+    suspend fun capture(screen: ScreenSnapshot): ByteArray? {
         val frame = try {
             tools.interfaces.evidenceFrame()
         } catch (_: AppAccessDenied) {

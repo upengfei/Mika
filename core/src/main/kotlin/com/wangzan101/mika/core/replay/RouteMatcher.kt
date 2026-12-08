@@ -23,7 +23,12 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
 /** 选中的路线和本次原话里的槽值(按 `{1}`、`{2}` 的顺序)。 */
-data class RouteChoice(val route: Route, val slots: List<String>, val explicitSteps: Boolean = false)
+data class RouteChoice(
+    val route: Route,
+    val slots: List<String>,
+    val explicitSteps: Boolean = false,
+    val checkpoints: Map<Int, List<com.wangzan101.mika.core.automation.TestAssertionSpec>> = emptyMap(),
+)
 
 /**
  * 任务开始时找一条以往成功的路线:先按 App 与字面相似度取候选,再用一次模型调用(没有候选就不调)选定并抽出槽值。

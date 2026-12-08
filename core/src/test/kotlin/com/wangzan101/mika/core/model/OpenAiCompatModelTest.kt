@@ -107,6 +107,14 @@ class OpenAiCompatModelTest {
             .setBody("data: {\"error\":{\"object\":\"error\",\"message\":\"$message\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}\n\ndata: [DONE]\n\n")
         assertTrue(streamError(frame("The input (25123 tokens) is longer than the model's context length (16384 tokens).")) is ModelError.ContextTooLong)
         assertTrue(streamError(frame("bad input")) is ModelError.BadResponse)
+        fun typed(type: String) = MockResponse().setHeader("Content-Type", "text/event-stream")
+            .setBody("data: {\"error\":{\"message\":\"busy\",\"type\":\"$type\"}}\n\ndata: [DONE]\n\n")
+        assertTrue(streamError(typed("rate_limit_exceeded")) is ModelError.RateLimited)
+        val serverError = streamError(typed("server_error")) as ModelError.Server
+        assertEquals(500, serverError.status)
+        assertEquals("busy", serverError.detail)
+        assertTrue(serverError.message.orEmpty().contains("busy"))
+        assertTrue(com.wangzan101.mika.core.agent.RetryPolicy.transient(serverError))
     }
 
     /** 整份回复已经收全,只是没发 `[DONE]`:照常说完,不当成流提前断了。 */

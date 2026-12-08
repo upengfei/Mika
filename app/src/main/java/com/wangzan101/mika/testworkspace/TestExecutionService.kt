@@ -167,8 +167,10 @@ data class TestScheduleReceipt(val scheduleId: String, val firstAtMs: Long, val 
 /** A verification failure outranks a model's success; passing assertions cannot hide a failed task. */
 fun testRunResult(summary: RunSummary): String = when {
     summary.outcome == "cancelled" -> "cancelled"
+    summary.outcome == "blocked" -> "blocked"
     summary.outcome == "failed" && summary.answerOrReason.orEmpty().startsWith("固定回归") -> "blocked"
     summary.verdict in setOf("fail", "cannot_verify") -> requireNotNull(summary.verdict)
+    summary.verdict == "no_assertions" && summary.outcome == "succeeded" -> "no_assertions"
     summary.outcome != null && summary.outcome != "succeeded" -> requireNotNull(summary.outcome)
     summary.judged != null && summary.judged != "done" -> requireNotNull(summary.judged)
     summary.verdict == "pass" -> "pass"
@@ -220,10 +222,19 @@ class TestRunRepository(
             }.getOrNull()
 
     fun assertions(runId: String): List<TestAssertionEvidence> {
-        val verification = events(runId).filterIsInstance<RunEvent.Verifier>().lastOrNull() ?: return emptyList()
+        val events = events(runId)
+        val ordered = events.filterIsInstance<RunEvent.AssertionStep>().map {
+            TestAssertionEvidence("步骤 ${it.afterStep} 后 · ${it.description}", when (it.verdict) {
+                "pass" -> "met"
+                "fail" -> "unmet"
+                "observed" -> "observed"
+                else -> "cannot_verify"
+            }, "${it.reason} · ${it.durationMs} 毫秒")
+        }
+        val verification = events.filterIsInstance<RunEvent.Verifier>().lastOrNull() ?: return ordered
         val details = runCatching { Json.parseToJsonElement(verification.detailJson) as JsonObject }.getOrNull()
-        val checks = details?.get("checks") as? JsonArray ?: return emptyList()
-        return checks.mapNotNull { check ->
+        val checks = details?.get("checks") as? JsonArray ?: return ordered
+        return ordered + checks.mapNotNull { check ->
             val row = check as? JsonObject ?: return@mapNotNull null
             fun field(name: String) = (row[name] as? JsonPrimitive)?.content
             TestAssertionEvidence(field("criterion") ?: return@mapNotNull null, field("status").orEmpty(),
@@ -233,14 +244,33 @@ class TestRunRepository(
 
     fun failureEvidence(runId: String): List<TestFailureEvidence> {
         val timeline = events(runId)
+        val issues = timeline.filterIsInstance<RunEvent.ExplorationIssue>()
+        val issueSteps = issues.map { it.step }.toSet()
         val results = timeline.filterIsInstance<RunEvent.ToolResult>()
         val failedActivities = timeline.filterIsInstance<RunEvent.Activity>().filter { it.failed }
+        val lastScreenshot = lastActionScreenshot(timeline)
         return timeline.mapNotNull { event ->
             when {
-                event is RunEvent.ToolResult && TestReportCopy.failed(event) &&
+                event is RunEvent.TestStepReview && event.flagged -> Triple(
+                    "第 ${event.step} 步 · ${event.description}", TestReportCopy.stepReview(event),
+                    event.screenshotId ?: event.beforeScreenshotId,
+                )
+                event is RunEvent.ExplorationIssue -> Triple("第 ${event.step} 步 · ${TestReportCopy.issueTitle(event.kind)}",
+                    TestReportCopy.issueDetail(event), event.screenshotId ?: event.beforeScreenshotId)
+                event is RunEvent.TaskEnded && event.outcome == "blocked" ->
+                    Triple("运行受阻", event.answerOrReason + (lastScreenshot?.let { "（附最后一次操作截图）" } ?: ""), lastScreenshot)
+                event is RunEvent.AssertionStep && event.verdict in setOf("fail", "cannot_verify") ->
+                    Triple("步骤 ${event.afterStep} 后 · ${event.description}", event.reason, event.screenshotId)
+                event is RunEvent.ActionVerification && event.error != null && event.step !in issueSteps ->
+                    Triple("第 ${event.step} 步 · 操作后核查", TestReportCopy.windowCheck(event), event.beforeScreenshotId)
+                event is RunEvent.ToolResult && event.step !in issueSteps && TestReportCopy.legacyActionCheck(event) != null ->
+                    requireNotNull(TestReportCopy.legacyActionCheck(event)).let { check ->
+                        Triple("第 ${event.step} 步 · 操作后核查", TestReportCopy.windowCheck(check), check.beforeScreenshotId)
+                    }
+                event is RunEvent.ToolResult && event.step !in issueSteps && TestReportCopy.failed(event) &&
                     failedActivities.none { it.step == event.step && it.callId == event.callId } ->
                     Triple("第 ${event.step} 步", TestReportCopy.toolDetail(event), event.screenshotId)
-                event is RunEvent.Activity && event.failed -> Triple(
+                event is RunEvent.Activity && event.failed && event.step !in issueSteps -> Triple(
                     "第 ${event.step} 步", TestReportCopy.failure(event.effect) ?: TestReportCopy.action(event.label),
                     results.firstOrNull { it.step == event.step && it.screenshotId != null }?.screenshotId,
                 )
@@ -248,8 +278,18 @@ class TestRunRepository(
                 event is RunEvent.Verifier && event.verdict != "pass" -> Triple("断言核查", verificationReason(event), verificationScreenshot(event))
                 else -> null
             }
-        }.takeLast(12).map { (step, detail, screenshotId) -> TestFailureEvidence(step, detail, screenshotId?.let { screenshot(runId, it) }) }
+        }.let { if (issues.isEmpty()) it.takeLast(12) else it }
+            .map { (step, detail, screenshotId) -> TestFailureEvidence(step, detail, screenshotId?.let { screenshot(runId, it) }) }
     }
+
+    private fun lastActionScreenshot(events: List<RunEvent>): Int? =
+        events.asReversed().firstNotNullOfOrNull {
+            when (it) {
+                is RunEvent.ToolResult -> it.screenshotId
+                is RunEvent.Replay -> it.screenshotId
+                else -> null
+            }
+        }
 
     private fun verificationReason(event: RunEvent.Verifier): String = runCatching {
         val detail = Json.parseToJsonElement(event.detailJson) as JsonObject
@@ -365,9 +405,9 @@ class TestRunRepository(
             line("执行过程", heading)
             reportTimeline(timeline).forEach { row ->
                 TestExportRedactor.text(displayTestText("${row.title} · ${row.detail}")).lineSequence().forEach { line(it) }
-                if (row.failure) {
-                    row.screenshotId?.let(::screenshot) ?: line("该步骤截图不可用")
-                }
+                row.screenshotId?.let(::screenshot)
+                row.beforeScreenshotId?.let { line("操作前截图"); screenshot(it) }
+                if (row.failure && row.screenshotId == null && row.beforeScreenshotId == null) line("该步骤截图不可用")
             }
             summary.answerOrReason?.takeIf { it.isNotBlank() && !TestReportCopy.isChinese(it) }?.let { original ->
                 line("运行原文", heading)
@@ -405,45 +445,76 @@ class TestRunRepository(
     private fun readEvents(directory: File): List<RunEvent> = File(directory, "events.jsonl").takeIf { it.isFile }
         ?.readLines()?.filter(String::isNotBlank)?.mapNotNull { runCatching { RunEvent.decode(it) }.getOrNull() }.orEmpty()
 
-    private data class ReportRow(val atMs: Long, val title: String, val detail: String, val failure: Boolean = false, val screenshotId: Int? = null)
+    private data class ReportRow(
+        val atMs: Long, val title: String, val detail: String, val failure: Boolean = false,
+        val screenshotId: Int? = null, val beforeScreenshotId: Int? = null,
+    )
 
     private fun reportTimeline(events: List<RunEvent>): List<ReportRow> {
         val results = events.filterIsInstance<RunEvent.ToolResult>().filter { it.screenshotId != null }.groupBy { it.step }
-        return events.mapNotNull { event ->
-            when (event) {
-                is RunEvent.Activity -> ReportRow(event.atMs, "步骤记录",
+        val lastScreenshot = lastActionScreenshot(events)
+        val dispatched = events.filterIsInstance<RunEvent.ActionDispatched>().map { it.step to it.callId }.toSet()
+        val reviewed = events.filterIsInstance<RunEvent.TestStepReview>().map { it.step to it.callId }.toSet()
+        fun checkRow(check: RunEvent.ActionVerification) = ReportRow(check.atMs, "操作后核查",
+            listOfNotNull("第 ${check.step} 步", TestReportCopy.windowCheck(check),
+                check.durationMs?.let { "耗时 ${it} 毫秒" },
+                check.beforeScreenshotId?.let { "附操作前截图" }).joinToString(" · "),
+            check.error != null, check.beforeScreenshotId)
+        return events.flatMap { event ->
+            listOfNotNull(when (event) {
+                is RunEvent.TestStepReview -> ReportRow(event.atMs, "第 ${event.step} 步 · ${event.description}",
+                    TestReportCopy.stepReview(event), event.flagged, event.screenshotId,
+                    event.beforeScreenshotId.takeIf { event.flagged })
+                is RunEvent.ExplorationIssue -> ReportRow(event.atMs, TestReportCopy.issueTitle(event.kind),
+                    "第 ${event.step} 步 · ${TestReportCopy.issueDetail(event)}", true, event.screenshotId ?: event.beforeScreenshotId)
+                is RunEvent.Activity -> if ((event.step to event.callId) in reviewed) null else ReportRow(event.atMs, "步骤记录",
                     listOfNotNull(TestReportCopy.action(event.label), event.target, TestReportCopy.failure(event.effect)).joinToString(" · "),
                     event.failed, results[event.step]?.firstOrNull()?.screenshotId)
-                is RunEvent.ToolResult -> ReportRow(event.atMs, "操作结果", TestReportCopy.toolDetail(event), TestReportCopy.failed(event), event.screenshotId)
+                is RunEvent.ActionDispatched -> ReportRow(event.atMs, "操作结果",
+                    listOfNotNull("第 ${event.step} 步", TestReportCopy.action(event.tool), "已发送",
+                        event.durationMs?.let { "耗时 ${it} 毫秒" }).joinToString(" · "))
+                is RunEvent.ActionVerification -> checkRow(event)
+                is RunEvent.AssertionStep -> ReportRow(event.atMs, "步骤断言",
+                    listOfNotNull("步骤 ${event.afterStep} 后", event.description, TestReportCopy.status(event.verdict), event.reason,
+                        "${event.durationMs} 毫秒", event.screenshotNote).joinToString(" · "),
+                    event.verdict in setOf("fail", "cannot_verify"), event.screenshotId)
+                is RunEvent.ToolResult -> if ((event.step to event.callId) in dispatched || (event.step to event.callId) in reviewed) null else
+                    ReportRow(event.atMs, "操作结果", TestReportCopy.toolDetail(event), TestReportCopy.failed(event), event.screenshotId)
                 is RunEvent.Replay -> ReportRow(event.atMs, "回放", TestReportCopy.replayDetail(event), !event.matched, event.screenshotId)
                 is RunEvent.ModelReply -> ReportRow(event.atMs, "模型调用",
                     "第 ${event.step} 步 · ${event.model.orEmpty()} · 输入/输出用量 ${event.inputTokens ?: "未知"}/${event.outputTokens ?: "未知"}")
                 is RunEvent.TaskEnded -> {
                     val result = TestReportCopy.status(event.outcome)
                     val detail = event.answerOrReason.takeIf { it.isNotBlank() && TestReportCopy.isChinese(it) }
-                    ReportRow(event.atMs, "运行结论", listOfNotNull(result, detail).joinToString(" · "))
+                    val blocked = event.outcome == "blocked"
+                    val shot = lastScreenshot.takeIf { blocked }
+                    ReportRow(event.atMs, "运行结论",
+                        listOfNotNull(result, detail, shot?.let { "最后一次操作截图" }).joinToString(" · "), blocked, shot)
                 }
                 is RunEvent.Criteria -> ReportRow(event.atMs, "验收条件", event.criteria.joinToString(" · "))
-                is RunEvent.Verifier -> ReportRow(event.atMs, "断言核查",
-                    "${TestReportCopy.status(event.verdict)} · ${verificationReason(event)}", event.verdict != "pass", verificationScreenshot(event))
+                is RunEvent.Verifier -> if (event.verdict == "no_assertions") null else ReportRow(event.atMs, "断言核查",
+                    "${TestReportCopy.status(event.verdict)} · ${verificationReason(event)}",
+                    event.verdict != "pass", verificationScreenshot(event))
                 else -> null
-            }
+            }, (event as? RunEvent.ToolResult)?.let(TestReportCopy::legacyActionCheck)?.let(::checkRow))
         }
     }
 
     private fun renderHtml(summary: RunSummary, events: List<RunEvent>, directory: File): String {
         val dateFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.SIMPLIFIED_CHINESE)
+        fun image(id: Int, caption: String): String {
+            val path = "screens/%04d.jpg".format(id)
+            val screenshot = File(directory, path)
+            if (!screenshot.isFile) return "该步骤截图不可用"
+            val base64 = Base64.getEncoder().encodeToString(screenshot.readBytes())
+            return "<details><summary>$caption</summary><a href=\"$path\"><img alt=\"$caption\" src=\"data:image/jpeg;base64,$base64\"></a></details>"
+        }
         val rows = reportTimeline(events).joinToString("\n") { row ->
-            val screenshotId = row.screenshotId
-            val evidence = if (!row.failure) "" else {
-                val screenshot = screenshotId?.let { File(directory, "screens/%04d.jpg".format(it)) }
-                if (screenshot?.isFile == true) {
-                    val id = requireNotNull(screenshotId)
-                    val base64 = Base64.getEncoder().encodeToString(screenshot.readBytes())
-                    "<a href=\"screens/%04d.jpg\"><img alt=\"失败截图\" src=\"data:image/jpeg;base64,%s\"></a>".format(id, base64)
-                } else "该步骤截图不可用"
-            }
-            "<tr class=\"${if (row.failure) "failure" else ""}\"><td>${dateFormat.format(java.util.Date(row.atMs))}</td><td>${row.title}</td><td>${TestExportRedactor.text(displayTestText(row.detail)).html()}</td><td>$evidence</td></tr>"
+            val evidence = listOfNotNull(
+                row.screenshotId?.let { image(it, "步骤画面") },
+                row.beforeScreenshotId?.let { image(it, "操作前截图") },
+            ).joinToString("").ifBlank { if (row.failure) "该步骤截图不可用" else "" }
+            "<tr class=\"${if (row.failure) "failure" else ""}\"><td>${dateFormat.format(java.util.Date(row.atMs))}</td><td>${row.title.html()}</td><td>${TestExportRedactor.text(displayTestText(row.detail)).html()}</td><td>$evidence</td></tr>"
         }
         val original = summary.answerOrReason?.takeIf { it.isNotBlank() && !TestReportCopy.isChinese(it) }?.let {
             "<details><summary>运行原文</summary><pre>${TestExportRedactor.text(displayTestText(it)).html()}</pre></details>"
